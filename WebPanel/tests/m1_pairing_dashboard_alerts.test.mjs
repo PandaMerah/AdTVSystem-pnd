@@ -946,6 +946,43 @@ describe('Milestone M1 — Core Schema, Pairing, Dashboard & Alerts Backend', ()
       ]);
       assert.equal(fhb2.device.registration_code, fp3.registrationCode);
       assert.equal(store.devices.get('tv-fs-race-notx').registration_code, fp3.registrationCode);
+
+      // Firestore replacePlaylistItems rejects nonexistent media_id with ValidationError (400) without mutating playlist
+      await db.createPlaylist({
+        id: 'fs-pl-check',
+        name: 'FS Check',
+        layout: 'fullscreen',
+        ticker_text: '',
+        ticker_speed: 35,
+        bg_color: '#09090b',
+        accent_color: '#6366f1',
+        show_clock: 1,
+        show_branding: 1,
+        branding_title: 'AdTV',
+        sidebar_title: 'Info',
+        sidebar_body: '',
+        revision: 'r1',
+        updated_at: Date.now(),
+      });
+      await assert.rejects(
+        () => db.replacePlaylistItems('fs-pl-check', [{ media_id: 'missing-fs-media', duration_sec: 5 }]),
+        (err) => err?.name === 'ValidationError' && err?.status === 400
+      );
+      await assert.rejects(
+        () =>
+          db.replacePlaylistItems('fs-pl-check', [
+            { id: 'dup-fs', media_id: 'media-demo-1', duration_sec: 5 },
+            { id: 'dup-fs', media_id: 'media-demo-2', duration_sec: 5 },
+          ]),
+        (err) => err?.name === 'ValidationError' && err?.status === 400
+      );
+      await assert.rejects(
+        () => db.replacePlaylistItems('fs-pl-check', [{ id: '   ', media_id: 'media-demo-1', duration_sec: 5 }]),
+        (err) => err?.name === 'ValidationError' && err?.status === 400
+      );
+      const fsPlAfter = await db.getPlaylistWithItems('fs-pl-check');
+      assert.deepEqual(fsPlAfter.items, []);
+      assert.deepEqual(store.playlists.get('fs-pl-check').items, []);
     `;
 
     const webPanelRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
@@ -1146,6 +1183,449 @@ describe('Milestone M1 — Core Schema, Pairing, Dashboard & Alerts Backend', ()
       }
       startTlsBlackhole.closeAllConnections?.();
       await new Promise((resolve) => startTlsBlackhole.close(() => resolve()));
+    }
+  });
+
+  it('12. Validates playlist items/layouts, clamps sound_display_settings, sanitizes negative telemetry, supports ?now=, and guards duplicate device IDs', async () => {
+    // 1. Playlist GET 404, invalid layout 400, non-finite ticker_speed 400
+    const missingPlGet = await apiJson('/api/admin/playlists/nonexistent-pl', { token: adminToken });
+    assert.equal(missingPlGet.status, 404);
+
+    const badLayoutCreate = await apiJson('/api/admin/playlists', {
+      method: 'POST',
+      token: adminToken,
+      body: { name: 'Bad Layout PL', layout: 'diagonal', ticker_speed: 35 },
+    });
+    assert.equal(badLayoutCreate.status, 400);
+    assert.ok(badLayoutCreate.data?.error);
+
+    const badSpeedCreate = await apiJson('/api/admin/playlists', {
+      method: 'POST',
+      token: adminToken,
+      body: { name: 'Bad Speed PL', layout: 'fullscreen', ticker_speed: 'fast' },
+    });
+    assert.equal(badSpeedCreate.status, 400);
+
+    const validPl = await apiJson('/api/admin/playlists', {
+      method: 'POST',
+      token: adminToken,
+      body: { name: 'Validation PL', layout: 'fullscreen' },
+    });
+    assert.equal(validPl.status, 201);
+
+    const badLayoutUpdate = await apiJson(`/api/admin/playlists/${validPl.data.id}`, {
+      method: 'PUT',
+      token: adminToken,
+      body: { layout: 'hexagonal' },
+    });
+    assert.equal(badLayoutUpdate.status, 400);
+
+    // 2. [T2-F6-02] Playlist items validation: non-array, missing media_id, nonexistent media_id, non-finite duration_sec, missing playlist 404
+    const missingPlItems = await apiJson('/api/admin/playlists/nonexistent-pl/items', {
+      method: 'PUT',
+      token: adminToken,
+      body: { items: [] },
+    });
+    assert.equal(missingPlItems.status, 404);
+
+    const nonArrayItems = await apiJson(`/api/admin/playlists/${validPl.data.id}/items`, {
+      method: 'PUT',
+      token: adminToken,
+      body: { items: 'not-an-array' },
+    });
+    assert.equal(nonArrayItems.status, 400);
+
+    const missingMediaField = await apiJson(`/api/admin/playlists/${validPl.data.id}/items`, {
+      method: 'PUT',
+      token: adminToken,
+      body: { items: [{ duration_sec: 5 }] },
+    });
+    assert.equal(missingMediaField.status, 400);
+
+    const nonexistentMedia = await apiJson(`/api/admin/playlists/${validPl.data.id}/items`, {
+      method: 'PUT',
+      token: adminToken,
+      body: { items: [{ media_id: 'does-not-exist-media', duration_sec: 5 }] },
+    });
+    assert.equal(nonexistentMedia.status, 400);
+    assert.match(nonexistentMedia.data.error, /does-not-exist-media/);
+
+    const badDuration = await apiJson(`/api/admin/playlists/${validPl.data.id}/items`, {
+      method: 'PUT',
+      token: adminToken,
+      body: { items: [{ media_id: 'media-demo-1', duration_sec: 'abc' }] },
+    });
+    assert.equal(badDuration.status, 400);
+
+    const clampedDuration = await apiJson(`/api/admin/playlists/${validPl.data.id}/items`, {
+      method: 'PUT',
+      token: adminToken,
+      body: { items: [{ media_id: 'media-demo-1', duration_sec: 0 }] },
+    });
+    assert.equal(clampedDuration.status, 200);
+    assert.equal(clampedDuration.data.items[0].duration_sec, 2);
+
+    // 3. Duplicate device ID on POST /api/admin/devices -> 409, and invalid orientation/negative alert minutes on POST
+    const badOrientCreate = await apiJson('/api/admin/devices', {
+      method: 'POST',
+      token: adminToken,
+      body: { id: 'tv-dup-guard', sound_display_settings: { orientation: 'diagonal' } },
+    });
+    assert.equal(badOrientCreate.status, 400);
+
+    const devCreate1 = await apiJson('/api/admin/devices', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        id: 'tv-dup-guard',
+        name: 'Dup Guard TV',
+        offline_alert_minutes: -5,
+        sound_display_settings: { volume: -10, brightness: 500, orientation: 'reverse-portrait' },
+      },
+    });
+    assert.equal(devCreate1.status, 201);
+    assert.equal(devCreate1.data.offline_alert_minutes, 0);
+    assert.equal(devCreate1.data.sound_display_settings.volume, 0);
+    assert.equal(devCreate1.data.sound_display_settings.brightness, 100);
+    assert.equal(devCreate1.data.sound_display_settings.orientation, 'reverse-portrait');
+
+    const devCreateDup = await apiJson('/api/admin/devices', {
+      method: 'POST',
+      token: adminToken,
+      body: { id: 'tv-dup-guard', name: 'Dup Guard 2' },
+    });
+    assert.equal(devCreateDup.status, 409);
+    assert.ok(devCreateDup.data?.error);
+
+    // 4. [T2-F8-03] PUT /api/admin/devices/:id rejects invalid orientations and clamps volume/brightness/offline_alert_minutes
+    for (const badOrient of ['diagonal', 'upside-down-99', 123, '']) {
+      const badOrientPut = await apiJson('/api/admin/devices/tv-dup-guard', {
+        method: 'PUT',
+        token: adminToken,
+        body: { sound_display_settings: { orientation: badOrient } },
+      });
+      assert.equal(badOrientPut.status, 400, `Expected 400 for orientation=${String(badOrient)}`);
+    }
+
+    const clampedPut = await apiJson('/api/admin/devices/tv-dup-guard', {
+      method: 'PUT',
+      token: adminToken,
+      body: {
+        offline_alert_minutes: -12,
+        sound_display_settings: { volume: -5, brightness: 999, orientation: 'portrait' },
+      },
+    });
+    assert.equal(clampedPut.status, 200);
+    assert.equal(clampedPut.data.offline_alert_minutes, 0);
+    assert.equal(clampedPut.data.sound_display_settings.volume, 0);
+    assert.equal(clampedPut.data.sound_display_settings.brightness, 100);
+    assert.equal(clampedPut.data.sound_display_settings.orientation, 'portrait');
+
+    // 5. [T2-F9-02] Negative and non-numeric heartbeat telemetry never persists < 0
+    const negHbNew = await apiJson('/api/devices/tv-neg-telemetry/heartbeat', {
+      method: 'POST',
+      body: {
+        ramTotalMb: -100,
+        ramFreeMb: -50,
+        storageTotalMb: -200,
+        storageFreeMb: -10,
+        uptimeSec: 'abc',
+        versionCode: -3,
+      },
+    });
+    assert.equal(negHbNew.status, 200);
+    const negDev = await getDevice('tv-neg-telemetry');
+    assert.equal(negDev.ram_total_mb, 0);
+    assert.equal(negDev.ram_free_mb, 0);
+    assert.equal(negDev.storage_total_mb, 0);
+    assert.equal(negDev.storage_free_mb, 0);
+    assert.equal(negDev.uptime_sec, 0);
+    assert.equal(negDev.version_code, 0);
+
+    // Valid telemetry followed by negative update preserves prior >= 0 values
+    await apiJson('/api/devices/tv-neg-telemetry/heartbeat', {
+      method: 'POST',
+      body: { ramTotalMb: 2048, uptimeSec: 120, versionCode: 2 },
+    });
+    await apiJson('/api/devices/tv-neg-telemetry/heartbeat', {
+      method: 'POST',
+      body: { ramTotalMb: -999, uptimeSec: -5, versionCode: -1 },
+    });
+    const preservedDev = await getDevice('tv-neg-telemetry');
+    assert.equal(preservedDev.ram_total_mb, 2048);
+    assert.equal(preservedDev.uptime_sec, 120);
+    assert.equal(preservedDev.version_code, 2);
+
+    // 6. Optional ?now=<epochMs> on GET /api/admin/devices and GET /api/admin/dashboard (64999ms online vs 65000ms offline)
+    const hbWindow = await apiJson('/api/devices/tv-dup-guard/heartbeat', {
+      method: 'POST',
+      body: { versionCode: 1 },
+    });
+    assert.equal(hbWindow.status, 200);
+    const t0 = hbWindow.data.serverTime;
+
+    const devsInside = await apiJson(`/api/admin/devices?now=${t0 + 64_999}`, { token: adminToken });
+    assert.equal(devsInside.status, 200);
+    assert.equal(devsInside.data.find((d) => d.id === 'tv-dup-guard')?.online, true);
+
+    const devsBoundary = await apiJson(`/api/admin/devices?now=${t0 + 65_000}`, { token: adminToken });
+    assert.equal(devsBoundary.status, 200);
+    assert.equal(devsBoundary.data.find((d) => d.id === 'tv-dup-guard')?.online, false);
+
+    const dashInside = await apiJson(`/api/admin/dashboard?now=${t0 + 64_999}`, { token: adminToken });
+    const dashBoundary = await apiJson(`/api/admin/dashboard?now=${t0 + 65_000}`, { token: adminToken });
+    assert.equal(dashInside.status, 200);
+    assert.equal(dashBoundary.status, 200);
+    assert.equal(dashInside.data.devices.find((d) => d.id === 'tv-dup-guard')?.online, true);
+    assert.equal(dashBoundary.data.devices.find((d) => d.id === 'tv-dup-guard')?.online, false);
+    assert.ok(dashBoundary.data.stats.offline > dashInside.data.stats.offline);
+  });
+
+  it('13. Rejects duplicate/colliding item.id, whitespace/array numeric coercion, and invalid playlist/device string or null inputs', async () => {
+    // 1. Duplicate / invalid / cross-playlist colliding item.id in PUT /api/admin/playlists/:id/items
+    const plCreate = await apiJson('/api/admin/playlists', {
+      method: 'POST',
+      token: adminToken,
+      body: { name: 'Item ID Check', layout: 'fullscreen' },
+    });
+    assert.equal(plCreate.status, 201);
+    const plId = plCreate.data.id;
+
+    // Duplicate item.id in same items array -> 400
+    const dupSameRes = await apiJson(`/api/admin/playlists/${plId}/items`, {
+      method: 'PUT',
+      token: adminToken,
+      body: {
+        items: [
+          { id: 'dup-id-1', media_id: 'media-demo-1', duration_sec: 5 },
+          { id: 'dup-id-1', media_id: 'media-demo-2', duration_sec: 5 },
+        ],
+      },
+    });
+    assert.equal(dupSameRes.status, 400);
+    assert.match(dupSameRes.data.error, /Duplicate item id/);
+
+    // Invalid explicit item.id ('', '   ', null, 123) -> 400
+    for (const badItemId of ['', '   ', null, 123]) {
+      const badIdRes = await apiJson(`/api/admin/playlists/${plId}/items`, {
+        method: 'PUT',
+        token: adminToken,
+        body: { items: [{ id: badItemId, media_id: 'media-demo-1', duration_sec: 5 }] },
+      });
+      assert.equal(badIdRes.status, 400, `Expected 400 for item.id=${JSON.stringify(badItemId)}`);
+    }
+
+    // Cross-playlist colliding item.id ('item-1' belongs to default-playlist) -> 200 with regenerated unique ID
+    const crossCollideRes = await apiJson(`/api/admin/playlists/${plId}/items`, {
+      method: 'PUT',
+      token: adminToken,
+      body: {
+        items: [
+          { id: 'item-1', media_id: 'media-demo-1', duration_sec: 5 },
+          { id: 'custom-pl-item-2', media_id: 'media-demo-2', duration_sec: 6 },
+        ],
+      },
+    });
+    assert.equal(crossCollideRes.status, 200);
+    assert.equal(crossCollideRes.data.items.length, 2);
+    assert.notEqual(crossCollideRes.data.items[0].id, 'item-1');
+    assert.equal(crossCollideRes.data.items[1].id, 'custom-pl-item-2');
+
+    // Same-playlist reorder preserving its own item.id -> 200 and preserves ID
+    const preservedId = crossCollideRes.data.items[0].id;
+    const reorderRes = await apiJson(`/api/admin/playlists/${plId}/items`, {
+      method: 'PUT',
+      token: adminToken,
+      body: {
+        items: [
+          { id: 'custom-pl-item-2', media_id: 'media-demo-2', duration_sec: 6 },
+          { id: preservedId, media_id: 'media-demo-1', duration_sec: 5 },
+        ],
+      },
+    });
+    assert.equal(reorderRes.status, 200);
+    assert.equal(reorderRes.data.items[0].id, 'custom-pl-item-2');
+    assert.equal(reorderRes.data.items[1].id, preservedId);
+
+    // default-playlist still keeps original item-1
+    const defPl = await apiJson('/api/admin/playlists/default-playlist', { token: adminToken });
+    assert.equal(defPl.status, 200);
+    assert.equal(defPl.data.items[0].id, 'item-1');
+
+    // 2. Whitespace '   ' and array [] / [5] non-scalar numeric coercion rejection
+    await apiJson('/api/devices/tv-ws-array/heartbeat', {
+      method: 'POST',
+      body: {
+        versionCode: 7,
+        ramTotalMb: 4096,
+        ramFreeMb: 2048,
+        storageTotalMb: 32768,
+        storageFreeMb: 16000,
+        uptimeSec: 500,
+      },
+    });
+    for (const badScalar of ['   ', [], [5]]) {
+      await apiJson('/api/devices/tv-ws-array/heartbeat', {
+        method: 'POST',
+        body: {
+          versionCode: badScalar,
+          ramTotalMb: badScalar,
+          ramFreeMb: badScalar,
+          storageTotalMb: badScalar,
+          storageFreeMb: badScalar,
+          uptimeSec: badScalar,
+        },
+      });
+    }
+    const wsDev = await getDevice('tv-ws-array');
+    assert.equal(wsDev.version_code, 7);
+    assert.equal(wsDev.ram_total_mb, 4096);
+    assert.equal(wsDev.ram_free_mb, 2048);
+    assert.equal(wsDev.storage_total_mb, 32768);
+    assert.equal(wsDev.storage_free_mb, 16000);
+    assert.equal(wsDev.uptime_sec, 500);
+
+    for (const badNum of ['   ', [], [5]]) {
+      const badVol = await apiJson('/api/admin/devices/tv-ws-array', {
+        method: 'PUT',
+        token: adminToken,
+        body: { sound_display_settings: { volume: badNum } },
+      });
+      assert.equal(badVol.status, 400);
+
+      const badBright = await apiJson('/api/admin/devices/tv-ws-array', {
+        method: 'PUT',
+        token: adminToken,
+        body: { sound_display_settings: { brightness: badNum } },
+      });
+      assert.equal(badBright.status, 400);
+
+      const badAlert = await apiJson('/api/admin/devices/tv-ws-array', {
+        method: 'PUT',
+        token: adminToken,
+        body: { offline_alert_minutes: badNum },
+      });
+      assert.equal(badAlert.status, 400);
+
+      const badSpeedPost = await apiJson('/api/admin/playlists', {
+        method: 'POST',
+        token: adminToken,
+        body: { name: 'Bad Speed', layout: 'fullscreen', ticker_speed: badNum },
+      });
+      assert.equal(badSpeedPost.status, 400);
+
+      const badSpeedPut = await apiJson(`/api/admin/playlists/${plId}`, {
+        method: 'PUT',
+        token: adminToken,
+        body: { ticker_speed: badNum },
+      });
+      assert.equal(badSpeedPut.status, 400);
+
+      const badDur = await apiJson(`/api/admin/playlists/${plId}/items`, {
+        method: 'PUT',
+        token: adminToken,
+        body: { items: [{ media_id: 'media-demo-1', duration_sec: badNum }] },
+      });
+      assert.equal(badDur.status, 400);
+    }
+
+    // Blank null/'' duration_sec still defaults cleanly to 10 (200)
+    const blankDur = await apiJson(`/api/admin/playlists/${plId}/items`, {
+      method: 'PUT',
+      token: adminToken,
+      body: {
+        items: [
+          { media_id: 'media-demo-1', duration_sec: null },
+          { media_id: 'media-demo-2', duration_sec: '' },
+        ],
+      },
+    });
+    assert.equal(blankDur.status, 200);
+    assert.equal(blankDur.data.items[0].duration_sec, 10);
+    assert.equal(blankDur.data.items[1].duration_sec, 10);
+
+    // 3. POST/PUT playlists & devices null/object/empty string & ticker_speed alignment
+    for (const badName of [null, '', '   ', { obj: 1 }, 123, []]) {
+      const badPlPost = await apiJson('/api/admin/playlists', {
+        method: 'POST',
+        token: adminToken,
+        body: { name: badName },
+      });
+      assert.equal(badPlPost.status, 400, `Expected 400 for POST playlist name=${JSON.stringify(badName)}`);
+
+      const badPlPut = await apiJson(`/api/admin/playlists/${plId}`, {
+        method: 'PUT',
+        token: adminToken,
+        body: { name: badName },
+      });
+      assert.equal(badPlPut.status, 400, `Expected 400 for PUT playlist name=${JSON.stringify(badName)}`);
+    }
+
+    for (const field of ['ticker_text', 'bg_color', 'accent_color', 'branding_title', 'sidebar_title', 'sidebar_body']) {
+      for (const badVal of [null, { obj: 1 }, 123, []]) {
+        const resPost = await apiJson('/api/admin/playlists', {
+          method: 'POST',
+          token: adminToken,
+          body: { name: 'Valid PL', [field]: badVal },
+        });
+        assert.equal(resPost.status, 400, `Expected 400 for POST playlist ${field}=${JSON.stringify(badVal)}`);
+
+        const resPut = await apiJson(`/api/admin/playlists/${plId}`, {
+          method: 'PUT',
+          token: adminToken,
+          body: { [field]: badVal },
+        });
+        assert.equal(resPut.status, 400, `Expected 400 for PUT playlist ${field}=${JSON.stringify(badVal)}`);
+      }
+    }
+
+    for (const badSpeed of [null, '']) {
+      const badSpeedPost = await apiJson('/api/admin/playlists', {
+        method: 'POST',
+        token: adminToken,
+        body: { name: 'Speed Gap', layout: 'fullscreen', ticker_speed: badSpeed },
+      });
+      assert.equal(badSpeedPost.status, 400);
+    }
+
+    // Device POST/PUT string & object validation
+    for (const badDevBody of [
+      { id: null },
+      { id: { obj: 1 } },
+      { id: '   ' },
+      { name: null },
+      { name: { obj: 1 } },
+      { name: '   ' },
+      { location: null },
+      { location: { obj: 1 } },
+      { offline_alert_email: null },
+      { offline_alert_email: { obj: 1 } },
+      { playlist_id: { obj: 1 } },
+    ]) {
+      const badDevPost = await apiJson('/api/admin/devices', {
+        method: 'POST',
+        token: adminToken,
+        body: badDevBody,
+      });
+      assert.equal(badDevPost.status, 400, `Expected 400 for POST device ${JSON.stringify(badDevBody)}`);
+    }
+
+    for (const badDevPutBody of [
+      { name: null },
+      { name: { obj: 1 } },
+      { name: '   ' },
+      { location: null },
+      { location: { obj: 1 } },
+      { offline_alert_email: null },
+      { offline_alert_email: { obj: 1 } },
+      { playlist_id: { obj: 1 } },
+    ]) {
+      const badDevPut = await apiJson('/api/admin/devices/tv-ws-array', {
+        method: 'PUT',
+        token: adminToken,
+        body: badDevPutBody,
+      });
+      assert.equal(badDevPut.status, 400, `Expected 400 for PUT device ${JSON.stringify(badDevPutBody)}`);
     }
   });
 });

@@ -1,5 +1,8 @@
 export type MediaType = 'image' | 'video' | 'web';
 export type ExtendedMediaType = MediaType | 'document' | 'youtube' | 'tiktok' | 'instagram';
+export type MediaStorageMode = 'auto' | 'screen' | 'standard';
+export type StorageAccountType = 'screen' | 'standard' | 'local' | 'social-json' | 'external-url';
+export type SocialPlatform = 'youtube' | 'tiktok' | 'instagram';
 export type LayoutType = 'fullscreen' | 'split' | 'lbar';
 export type TransitionType = 'fade' | 'slide' | 'zoom' | 'none';
 
@@ -37,7 +40,7 @@ export interface EmergencyContact {
 
 export interface DriveConfigSummary {
   enabled?: boolean;
-  mode?: 'screen' | 'standard' | string;
+  mode?: 'screen' | 'standard' | 'mock' | 'oauth' | string;
   email?: string;
   folderId?: string;
   clientId?: string;
@@ -46,6 +49,25 @@ export interface DriveConfigSummary {
   accessToken?: string;
   privateKey?: string;
   serviceAccountJson?: string;
+  tokenUrl?: string;
+  uploadUrl?: string;
+  hasClientSecret?: boolean;
+  hasRefreshToken?: boolean;
+}
+
+export interface StandardDriveSettings extends DriveConfigSummary {
+  enabled: boolean;
+  mode: 'mock' | 'oauth' | string;
+}
+
+export interface SocialLinkEntry {
+  id: string;
+  title: string;
+  type: SocialPlatform;
+  url: string;
+  embedUrl: string;
+  videoId: string;
+  createdAt: number;
 }
 
 export interface DashboardStats {
@@ -74,7 +96,19 @@ export interface MediaItem {
   filename: string | null;
   mime_type: string | null;
   size_bytes: number;
+  embed_url?: string | null;
+  embedUrl?: string | null;
+  original_url?: string | null;
+  storage_account?: StorageAccountType | string;
+  storage_provider?: string | null;
+  storageProvider?: string | null;
+  drive_file_id?: string | null;
+  screen_id?: string | null;
   created_at: number;
+}
+
+export interface ExtendedMediaItem extends Omit<MediaItem, 'type'> {
+  type: ExtendedMediaType;
 }
 
 export interface PlaylistItem {
@@ -88,6 +122,12 @@ export interface PlaylistItem {
   title: string;
   type: MediaType;
   url: string;
+  original_url?: string | null;
+  embed_url?: string | null;
+  embedUrl?: string | null;
+  storage_account?: StorageAccountType | string;
+  storage_provider?: string | null;
+  storageProvider?: string | null;
   mime_type: string | null;
 }
 

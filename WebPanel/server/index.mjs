@@ -9,8 +9,11 @@ import { put } from '@vercel/blob';
 import {
   ensureDb,
   USE_FIREBASE,
-  UPLOADS_DIR,
-  APK_DIR,
+  getUploadsDir,
+  getApkDir,
+  ALLOWED_ORIENTATIONS,
+  ALLOWED_PLAYLIST_LAYOUTS,
+  ValidationError,
   listMedia,
   getMedia,
   createMedia,
@@ -35,7 +38,11 @@ import {
   getPlayerRevision,
   sanitizeDeviceForApi,
   sanitizeDeviceForPlayer,
+  maskDriveConfig,
+  getStandardDriveConfig,
+  setStandardDriveConfig,
   normalizeRegistrationCode,
+  parseStrictFiniteNumber,
   listApkReleases,
   getLatestApkRelease,
   getApkRelease,
@@ -49,19 +56,153 @@ import {
   startOfflineMonitor,
   stopOfflineMonitor,
 } from './alerts/offlineMonitor.mjs';
+import {
+  googleDriveAdapter,
+  DriveUploadError,
+  detectUploadedMediaType,
+} from './storage/googleDrive.mjs';
+import {
+  parseSocialUrl,
+  validateHttpUrl,
+  readSocialLinks,
+  addSocialLink,
+  removeSocialLink,
+  withSocialSyncLock,
+} from './storage/socialLinks.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.join(__dirname, '..', 'dist');
 const PORT = Number(process.env.PORT || 3001);
 const USE_BLOB = Boolean(process.env.BLOB_READ_WRITE_TOKEN);
 const ONLINE_THRESHOLD_MS = 65_000;
+const ALLOWED_ORIENTATION_SET = new Set(ALLOWED_ORIENTATIONS);
+const ALLOWED_PLAYLIST_LAYOUT_SET = new Set(ALLOWED_PLAYLIST_LAYOUTS);
+
+function parseOptionalNow(rawNow) {
+  const parsed = parseStrictFiniteNumber(rawNow);
+  return parsed !== null && parsed > 0 ? parsed : Date.now();
+}
+
+function validateSoundDisplaySettingsInput(sd) {
+  if (sd === undefined) return null;
+  if (!sd || typeof sd !== 'object' || Array.isArray(sd)) {
+    return 'sound_display_settings must be an object';
+  }
+  if (sd.orientation !== undefined) {
+    if (typeof sd.orientation !== 'string' || !ALLOWED_ORIENTATION_SET.has(sd.orientation)) {
+      return `Invalid orientation; must be one of: ${ALLOWED_ORIENTATIONS.join(', ')}`;
+    }
+  }
+  if (sd.volume !== undefined) {
+    if (parseStrictFiniteNumber(sd.volume) === null) {
+      return 'sound_display_settings.volume must be a finite number';
+    }
+  }
+  if (sd.brightness !== undefined) {
+    if (parseStrictFiniteNumber(sd.brightness) === null) {
+      return 'sound_display_settings.brightness must be a finite number';
+    }
+  }
+  return null;
+}
+
+const PLAYLIST_STRING_FIELDS = [
+  'ticker_text',
+  'bg_color',
+  'accent_color',
+  'branding_title',
+  'sidebar_title',
+  'sidebar_body',
+];
+
+function validatePlaylistFields(body, { requireNameDefault = false } = {}) {
+  if (body === undefined) return null;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return 'Request body must be a JSON object';
+  }
+
+  if (body.name !== undefined || !requireNameDefault) {
+    if (body.name !== undefined) {
+      if (typeof body.name !== 'string') {
+        return 'name must be a string';
+      }
+      if (body.name.trim() === '') {
+        return 'name must be a non-empty string';
+      }
+    }
+  }
+
+  for (const field of PLAYLIST_STRING_FIELDS) {
+    if (body[field] !== undefined && typeof body[field] !== 'string') {
+      return `${field} must be a string`;
+    }
+  }
+
+  if (body.layout !== undefined) {
+    if (typeof body.layout !== 'string' || !ALLOWED_PLAYLIST_LAYOUT_SET.has(body.layout)) {
+      return `Invalid layout; must be one of: ${ALLOWED_PLAYLIST_LAYOUTS.join(', ')}`;
+    }
+  }
+
+  if (body.ticker_speed !== undefined) {
+    if (parseStrictFiniteNumber(body.ticker_speed) === null) {
+      return 'ticker_speed must be a finite number';
+    }
+  }
+
+  return null;
+}
+
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function formatStandardDriveResponse(rawCfg) {
+  const masked = maskDriveConfig(rawCfg);
+  if (!masked) {
+    return {
+      enabled: false,
+      mode: 'mock',
+      folderId: '',
+      hasClientSecret: false,
+      hasRefreshToken: false,
+    };
+  }
+  return {
+    ...masked,
+    hasClientSecret: Boolean(rawCfg?.clientSecret),
+    hasRefreshToken: Boolean(rawCfg?.refreshToken),
+  };
+}
+
+async function unlinkIfExists(filePath) {
+  if (!filePath) return;
+  try {
+    if (fs.existsSync(filePath)) {
+      await fs.promises.unlink(filePath);
+    }
+  } catch {
+    // ignore cleanup error
+  }
+}
 
 export const app = express();
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
+const staticUploadHandlers = new Map();
+function getStaticUploadsHandler(dir) {
+  if (!staticUploadHandlers.has(dir)) {
+    staticUploadHandlers.set(dir, express.static(dir, { maxAge: '7d' }));
+  }
+  return staticUploadHandlers.get(dir);
+}
+
 if (!USE_BLOB) {
-  app.use('/uploads', express.static(UPLOADS_DIR, { maxAge: '7d' }));
+  app.use('/uploads', (req, res, next) => {
+    const dir = getUploadsDir();
+    return getStaticUploadsHandler(dir)(req, res, next);
+  });
 }
 
 let alertMailer = createMailerFromEnv();
@@ -173,12 +314,22 @@ function enrichDeviceForAdmin(device, now = Date.now()) {
   };
 }
 
+function sanitizeUploadExt(originalname) {
+  const cleaned = String(originalname || '').replace(/[\r\n\0]/g, '');
+  const ext = path.extname(cleaned);
+  return /^\.[a-zA-Z0-9]{1,16}$/.test(ext) ? ext : '';
+}
+
 const uploadStorage = USE_BLOB
   ? multer.memoryStorage()
   : multer.diskStorage({
-      destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
+      destination: (_req, _file, cb) => {
+        const dir = getUploadsDir();
+        fs.mkdirSync(dir, { recursive: true });
+        cb(null, dir);
+      },
       filename: (_req, file, cb) => {
-        const ext = path.extname(file.originalname) || '';
+        const ext = sanitizeUploadExt(file.originalname);
         cb(null, `${Date.now()}-${crypto.randomUUID().slice(0, 8)}${ext}`);
       },
     });
@@ -186,7 +337,11 @@ const uploadStorage = USE_BLOB
 const apkStorage = USE_BLOB
   ? multer.memoryStorage()
   : multer.diskStorage({
-      destination: (_req, _file, cb) => cb(null, APK_DIR),
+      destination: (_req, _file, cb) => {
+        const dir = getApkDir();
+        fs.mkdirSync(dir, { recursive: true });
+        cb(null, dir);
+      },
       filename: (_req, file, cb) => {
         const safeName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
         cb(null, `${Date.now()}-${safeName}`);
@@ -319,7 +474,7 @@ app.get('/api/apk/latest', async (req, res) => {
 
 app.get('/api/apk/download/:filename', (req, res) => {
   const safeFile = path.basename(req.params.filename);
-  const fullPath = path.join(APK_DIR, safeFile);
+  const fullPath = path.join(getApkDir(), safeFile);
   if (!fs.existsSync(fullPath)) {
     return res.status(404).json({ error: 'APK file not found on local disk' });
   }
@@ -328,73 +483,270 @@ app.get('/api/apk/download/:filename', (req, res) => {
   fs.createReadStream(fullPath).pipe(res);
 });
 
+// -------------------- ADMIN: STORAGE (GOOGLE DRIVE) --------------------
+app.get('/api/admin/storage/drive', requireAuth, async (_req, res) => {
+  const cfg = await getStandardDriveConfig();
+  res.json(formatStandardDriveResponse(cfg));
+});
+
+app.put('/api/admin/storage/drive', requireAuth, async (req, res) => {
+  if (!isPlainObject(req.body)) {
+    return res.status(400).json({ error: 'Request body must be a JSON object' });
+  }
+  const saved = await setStandardDriveConfig(req.body);
+  res.json(formatStandardDriveResponse(saved));
+});
+
 // -------------------- ADMIN: MEDIA --------------------
+const ALLOWED_URL_MEDIA_TYPES = new Set([
+  'image',
+  'video',
+  'document',
+  'web',
+  'youtube',
+  'tiktok',
+  'instagram',
+]);
+const SOCIAL_MEDIA_TYPES = new Set(['youtube', 'tiktok', 'instagram']);
+
 app.get('/api/admin/media', requireAuth, async (_req, res) => {
-  res.json(await listMedia());
+  const result = await withSocialSyncLock(async () => {
+    const [dbMedia, socialData] = await Promise.all([listMedia(), readSocialLinks()]);
+    const existingIds = new Set(dbMedia.map((m) => m.id));
+    let backfilled = false;
+
+    for (const link of socialData.links) {
+      if (!link || typeof link !== 'object') continue;
+      const linkId = link.id ? String(link.id) : '';
+      if (!linkId || existingIds.has(linkId)) continue;
+      if (!SOCIAL_MEDIA_TYPES.has(link.type)) continue;
+      const parsed = parseSocialUrl(link.url, link.type);
+      if (!parsed) continue;
+      if (await getMedia(linkId)) {
+        existingIds.add(linkId);
+        continue;
+      }
+      await createMedia(
+        {
+          id: linkId,
+          title: String(link.title || link.type),
+          type: link.type,
+          url: parsed.originalUrl,
+          filename: null,
+          mime_type: null,
+          size_bytes: 0,
+          embed_url: link.embedUrl || link.embed_url || parsed.embedUrl,
+          storage_account: 'social-json',
+          storage_provider: 'social-json',
+          drive_file_id: null,
+          screen_id: null,
+          created_at: Number(link.createdAt || link.created_at || Date.now()),
+        },
+        { ignoreConflict: true }
+      );
+      existingIds.add(linkId);
+      backfilled = true;
+    }
+
+    return backfilled ? await listMedia() : dbMedia;
+  });
+
+  res.json(result);
+});
+
+app.get('/api/admin/media/social-links', requireAuth, async (_req, res) => {
+  res.json(await readSocialLinks());
 });
 
 app.post('/api/admin/media/upload', requireAuth, mediaUpload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
-  const mime = req.file.mimetype || '';
-  const type = mime.startsWith('video/') ? 'video' : 'image';
+  const diskPath = !USE_BLOB ? req.file.path : null;
+  let keepLocalFile = false;
+
+  try {
+    const detected = detectUploadedMediaType(req.file.mimetype, req.file.originalname);
+    const id = `media-${crypto.randomUUID().slice(0, 8)}`;
+    const rawTitle =
+      typeof req.body?.title === 'string'
+        ? req.body.title.replace(/[\r\n\0]+/g, ' ').trim()
+        : '';
+    const fallbackTitle = String(req.file.originalname || '')
+      .replace(/[\r\n\0]+/g, ' ')
+      .trim();
+    const title = rawTitle || fallbackTitle || id;
+    const screenId =
+      typeof req.body?.screenId === 'string' && req.body.screenId.trim()
+        ? req.body.screenId.trim()
+        : null;
+    const storageMode = req.body?.storageMode;
+
+    const screenDevice = screenId ? await getDevice(screenId) : null;
+    const standardDriveConfig = await getStandardDriveConfig();
+
+    const driveResult = await googleDriveAdapter.uploadMedia({
+      buffer: USE_BLOB ? req.file.buffer : undefined,
+      filePath: diskPath || undefined,
+      filename: req.file.originalname || req.file.filename || id,
+      mimeType: detected.mimeType,
+      mediaId: id,
+      storageMode,
+      screenDevice,
+      standardDriveConfig,
+    });
+
+    let url = driveResult.url;
+    let storedFilename = null;
+
+    if (driveResult.storageAccount === 'local') {
+      if (USE_BLOB) {
+        const ext = sanitizeUploadExt(req.file.originalname);
+        const blob = await put(`media/${id}${ext}`, req.file.buffer, {
+          access: 'public',
+          contentType: detected.mimeType,
+        });
+        url = blob.url;
+      } else {
+        storedFilename = req.file.filename;
+        url = `/uploads/${req.file.filename}`;
+        keepLocalFile = true;
+      }
+    }
+
+    const created = await createMedia({
+      id,
+      title,
+      type: detected.type,
+      url,
+      filename: storedFilename,
+      mime_type: detected.mimeType,
+      size_bytes: req.file.size,
+      embed_url: null,
+      storage_account: driveResult.storageAccount,
+      storage_provider: driveResult.storageProvider,
+      drive_file_id: driveResult.driveFileId,
+      screen_id: screenId,
+      created_at: Date.now(),
+    });
+
+    res.status(201).json(created);
+  } catch (err) {
+    if (err instanceof DriveUploadError || err instanceof ValidationError) {
+      return res.status(err.status).json({ error: err.message });
+    }
+    throw err;
+  } finally {
+    if (!keepLocalFile) {
+      await unlinkIfExists(diskPath);
+    }
+  }
+});
+
+app.post('/api/admin/media/url', requireAuth, async (req, res) => {
+  if (!isPlainObject(req.body)) {
+    return res.status(400).json({ error: 'Request body must be a JSON object' });
+  }
+
+  const rawTitle = req.body.title;
+  const rawUrl = req.body.url;
+  const rawType = req.body.type === undefined ? 'web' : req.body.type;
+
+  if (typeof rawTitle !== 'string' || typeof rawUrl !== 'string') {
+    return res.status(400).json({ error: 'title and url must be strings' });
+  }
+
+  const title = rawTitle.trim();
+  const url = rawUrl.trim();
+  if (!title || !url) {
+    return res.status(400).json({ error: 'title and url are required' });
+  }
+
+  if (typeof rawType !== 'string' || !ALLOWED_URL_MEDIA_TYPES.has(rawType)) {
+    return res.status(400).json({ error: 'Invalid media type' });
+  }
+
+  if (!validateHttpUrl(url)) {
+    return res.status(400).json({ error: 'Invalid or unsafe URL; only http and https URLs are allowed' });
+  }
+
   const id = `media-${crypto.randomUUID().slice(0, 8)}`;
-  const title = (req.body?.title || req.file.originalname).trim();
   const now = Date.now();
 
-  let url = '';
-  let storedFilename = null;
+  if (SOCIAL_MEDIA_TYPES.has(rawType)) {
+    const parsedSocial = parseSocialUrl(url, rawType);
+    if (!parsedSocial) {
+      return res.status(400).json({ error: `Invalid ${rawType} video URL` });
+    }
 
-  if (USE_BLOB) {
-    const ext = path.extname(req.file.originalname) || '';
-    const blob = await put(`media/${id}${ext}`, req.file.buffer, { access: 'public', contentType: mime });
-    url = blob.url;
-  } else {
-    storedFilename = req.file.filename;
-    url = `/uploads/${req.file.filename}`;
+    const created = await withSocialSyncLock(async () => {
+      await addSocialLink({
+        id,
+        title,
+        type: rawType,
+        url: parsedSocial.originalUrl,
+        embedUrl: parsedSocial.embedUrl,
+        videoId: parsedSocial.videoId,
+        createdAt: now,
+      });
+
+      try {
+        return await createMedia({
+          id,
+          title,
+          type: rawType,
+          url: parsedSocial.originalUrl,
+          filename: null,
+          mime_type: null,
+          size_bytes: 0,
+          embed_url: parsedSocial.embedUrl,
+          storage_account: 'social-json',
+          storage_provider: 'social-json',
+          drive_file_id: null,
+          screen_id: null,
+          created_at: now,
+        });
+      } catch (err) {
+        await removeSocialLink(id);
+        throw err;
+      }
+    });
+    return res.status(201).json(created);
   }
 
   const created = await createMedia({
     id,
     title,
-    type,
+    type: rawType,
     url,
-    filename: storedFilename,
-    mime_type: mime,
-    size_bytes: req.file.size,
+    filename: null,
+    mime_type: rawType === 'document' ? 'application/pdf' : null,
+    size_bytes: 0,
+    embed_url: null,
+    storage_account: 'external-url',
+    storage_provider: 'external-url',
+    drive_file_id: null,
+    screen_id: null,
     created_at: now,
   });
-
-  res.status(201).json(created);
-});
-
-app.post('/api/admin/media/url', requireAuth, async (req, res) => {
-  const { title, url, type = 'web' } = req.body || {};
-  if (!title || !url) return res.status(400).json({ error: 'title and url are required' });
-  if (!['image', 'video', 'web'].includes(type)) {
-    return res.status(400).json({ error: 'Invalid media type' });
-  }
-  const id = `media-${crypto.randomUUID().slice(0, 8)}`;
-  const created = await createMedia({
-    id,
-    title: title.trim(),
-    type,
-    url: url.trim(),
-    filename: null,
-    mime_type: null,
-    size_bytes: 0,
-    created_at: Date.now(),
-  });
-  res.status(201).json(created);
+  return res.status(201).json(created);
 });
 
 app.delete('/api/admin/media/:id', requireAuth, async (req, res) => {
-  const media = await getMedia(req.params.id);
+  const media = await withSocialSyncLock(async () => {
+    const existing = await getMedia(req.params.id);
+    if (!existing) return null;
+
+    if (SOCIAL_MEDIA_TYPES.has(existing.type)) {
+      await removeSocialLink(existing.id);
+    }
+
+    await deleteMedia(existing.id);
+    return existing;
+  });
+
   if (!media) return res.status(404).json({ error: 'Media not found' });
 
-  await deleteMedia(req.params.id);
-
   if (media.filename && !USE_BLOB) {
-    const filePath = path.join(UPLOADS_DIR, media.filename);
+    const filePath = path.join(getUploadsDir(), path.basename(media.filename));
     if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
   }
 
@@ -407,7 +759,18 @@ app.get('/api/admin/playlists', requireAuth, async (_req, res) => {
   res.json(await listPlaylists());
 });
 
+app.get('/api/admin/playlists/:id', requireAuth, async (req, res) => {
+  const playlist = await getPlaylistWithItems(req.params.id);
+  if (!playlist) return res.status(404).json({ error: 'Playlist not found' });
+  res.json(playlist);
+});
+
 app.post('/api/admin/playlists', requireAuth, async (req, res) => {
+  const validationError = validatePlaylistFields(req.body, { requireNameDefault: true });
+  if (validationError) {
+    return res.status(400).json({ error: validationError });
+  }
+
   const {
     name = 'New Playlist',
     layout = 'fullscreen',
@@ -422,12 +785,17 @@ app.post('/api/admin/playlists', requireAuth, async (req, res) => {
     sidebar_body = '',
   } = req.body || {};
 
+  const parsedSpeed = parseStrictFiniteNumber(ticker_speed);
+  if (parsedSpeed === null) {
+    return res.status(400).json({ error: 'ticker_speed must be a finite number' });
+  }
+
   const created = await createPlaylist({
     id: `pl-${crypto.randomUUID().slice(0, 8)}`,
-    name,
+    name: name.trim(),
     layout,
     ticker_text,
-    ticker_speed,
+    ticker_speed: parsedSpeed,
     bg_color,
     accent_color,
     show_clock: show_clock ? 1 : 0,
@@ -443,18 +811,40 @@ app.post('/api/admin/playlists', requireAuth, async (req, res) => {
 });
 
 app.put('/api/admin/playlists/:id', requireAuth, async (req, res) => {
-  const updated = await updatePlaylist(req.params.id, req.body || {});
+  const validationError = validatePlaylistFields(req.body);
+  if (validationError) {
+    return res.status(400).json({ error: validationError });
+  }
+
+  const body = { ...(req.body || {}) };
+  if (body.name !== undefined) {
+    body.name = body.name.trim();
+  }
+  if (body.ticker_speed !== undefined) {
+    body.ticker_speed = parseStrictFiniteNumber(body.ticker_speed);
+  }
+
+  const updated = await updatePlaylist(req.params.id, body);
   if (!updated) return res.status(404).json({ error: 'Playlist not found' });
   broadcastSSE('config-updated', { playlistId: req.params.id, revision: updated.revision, ts: Date.now() });
   res.json(updated);
 });
 
 app.put('/api/admin/playlists/:id/items', requireAuth, async (req, res) => {
-  const items = Array.isArray(req.body?.items) ? req.body.items : [];
-  const updated = await replacePlaylistItems(req.params.id, items);
-  if (!updated) return res.status(404).json({ error: 'Playlist not found' });
-  broadcastSSE('config-updated', { playlistId: req.params.id, revision: updated.revision, ts: Date.now() });
-  res.json(updated);
+  if (!Array.isArray(req.body?.items)) {
+    return res.status(400).json({ error: 'items must be an array' });
+  }
+  try {
+    const updated = await replacePlaylistItems(req.params.id, req.body.items);
+    if (!updated) return res.status(404).json({ error: 'Playlist not found' });
+    broadcastSSE('config-updated', { playlistId: req.params.id, revision: updated.revision, ts: Date.now() });
+    res.json(updated);
+  } catch (err) {
+    if (err instanceof ValidationError) {
+      return res.status(err.status).json({ error: err.message });
+    }
+    throw err;
+  }
 });
 
 app.delete('/api/admin/playlists/:id', requireAuth, async (req, res) => {
@@ -464,14 +854,14 @@ app.delete('/api/admin/playlists/:id', requireAuth, async (req, res) => {
 });
 
 // -------------------- ADMIN: DASHBOARD, DEVICES & ALERTS --------------------
-app.get('/api/admin/dashboard', requireAuth, async (_req, res) => {
+app.get('/api/admin/dashboard', requireAuth, async (req, res) => {
   const [devices, playlists, media, apks] = await Promise.all([
     listDevices(),
     listPlaylists(),
     listMedia(),
     listApkReleases(),
   ]);
-  const now = Date.now();
+  const now = parseOptionalNow(req.query?.now);
   const stats = computeDeviceStats(devices, now);
   const enriched = devices.map((d) => enrichDeviceForAdmin(d, now));
   res.json({
@@ -487,7 +877,7 @@ app.get('/api/admin/dashboard', requireAuth, async (_req, res) => {
 
 app.get('/api/admin/devices', requireAuth, async (req, res) => {
   const rows = await listDevices();
-  const now = Date.now();
+  const now = parseOptionalNow(req.query?.now);
   const enriched = rows.map((d) => enrichDeviceForAdmin(d, now));
   if (req.query.includeStats === '1' || req.query.includeStats === 'true') {
     return res.json({
@@ -499,7 +889,27 @@ app.get('/api/admin/devices', requireAuth, async (req, res) => {
 });
 
 app.post('/api/admin/devices/register', requireAuth, async (req, res) => {
-  const { registrationCode, name, location, playlist_id, drive_config } = req.body || {};
+  const body = req.body || {};
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return res.status(400).json({ error: 'Request body must be a JSON object' });
+  }
+  const { registrationCode, name, location, playlist_id, drive_config } = body;
+  if (registrationCode !== undefined && typeof registrationCode !== 'string') {
+    return res.status(400).json({ error: 'registrationCode must be a string' });
+  }
+  if (name !== undefined && typeof name !== 'string') {
+    return res.status(400).json({ error: 'name must be a string' });
+  }
+  if (location !== undefined && typeof location !== 'string') {
+    return res.status(400).json({ error: 'location must be a string' });
+  }
+  if (playlist_id !== undefined && playlist_id !== null && typeof playlist_id !== 'string') {
+    return res.status(400).json({ error: 'playlist_id must be a string or null' });
+  }
+  if (drive_config !== undefined && drive_config !== null && !isPlainObject(drive_config)) {
+    return res.status(400).json({ error: 'drive_config must be an object or null' });
+  }
+
   const normalizedCode = normalizeRegistrationCode(registrationCode);
   if (!normalizedCode) {
     return res.status(400).json({ error: 'Registration code is required' });
@@ -539,9 +949,60 @@ app.post('/api/admin/devices/register', requireAuth, async (req, res) => {
 });
 
 app.post('/api/admin/devices', requireAuth, async (req, res) => {
+  if (req.body !== undefined && (!req.body || typeof req.body !== 'object' || Array.isArray(req.body))) {
+    return res.status(400).json({ error: 'Request body must be a JSON object' });
+  }
   const body = req.body || {};
-  const deviceId = (body.id || `tv-${crypto.randomUUID().slice(0, 6)}`).trim();
-  const playlistId = body.playlist_id || null;
+
+  if (body.id !== undefined) {
+    if (typeof body.id !== 'string') {
+      return res.status(400).json({ error: 'id must be a string' });
+    }
+    if (body.id.trim() === '') {
+      return res.status(400).json({ error: 'id must be a non-empty string' });
+    }
+  }
+  if (body.name !== undefined) {
+    if (typeof body.name !== 'string') {
+      return res.status(400).json({ error: 'name must be a string' });
+    }
+    if (body.name.trim() === '') {
+      return res.status(400).json({ error: 'name must be a non-empty string' });
+    }
+  }
+  if (body.location !== undefined && typeof body.location !== 'string') {
+    return res.status(400).json({ error: 'location must be a string' });
+  }
+  if (body.offline_alert_email !== undefined && typeof body.offline_alert_email !== 'string') {
+    return res.status(400).json({ error: 'offline_alert_email must be a string' });
+  }
+  if (body.playlist_id !== undefined && body.playlist_id !== null && typeof body.playlist_id !== 'string') {
+    return res.status(400).json({ error: 'playlist_id must be a string or null' });
+  }
+  if (body.drive_config !== undefined && body.drive_config !== null && !isPlainObject(body.drive_config)) {
+    return res.status(400).json({ error: 'drive_config must be an object or null' });
+  }
+
+  const deviceId =
+    body.id !== undefined ? body.id.trim() : `tv-${crypto.randomUUID().slice(0, 6)}`;
+  const playlistId = body.playlist_id ? body.playlist_id.trim() || null : null;
+
+  const sdError = validateSoundDisplaySettingsInput(body.sound_display_settings);
+  if (sdError) {
+    return res.status(400).json({ error: sdError });
+  }
+  let alertMinutes = 0;
+  if (body.offline_alert_minutes !== undefined) {
+    const parsedAlert = parseStrictFiniteNumber(body.offline_alert_minutes);
+    if (parsedAlert === null) {
+      return res.status(400).json({ error: 'offline_alert_minutes must be a finite number' });
+    }
+    alertMinutes = Math.max(0, parsedAlert);
+  }
+
+  if (await getDevice(deviceId)) {
+    return res.status(409).json({ error: 'Device already exists' });
+  }
 
   if (playlistId) {
     const existingPlaylist = await getPlaylistWithItems(playlistId);
@@ -553,8 +1014,8 @@ app.post('/api/admin/devices', requireAuth, async (req, res) => {
   const now = Date.now();
   const created = await createDevice({
     id: deviceId,
-    name: String(body.name || deviceId).trim(),
-    location: String(body.location || '').trim(),
+    name: body.name !== undefined ? body.name.trim() : deviceId,
+    location: body.location !== undefined ? body.location.trim() : '',
     playlist_id: playlistId,
     registered: 1,
     registration_code: null,
@@ -565,8 +1026,8 @@ app.post('/api/admin/devices', requireAuth, async (req, res) => {
     network_settings: body.network_settings || {},
     sound_display_settings: body.sound_display_settings,
     working_hours: body.working_hours,
-    offline_alert_minutes: Number(body.offline_alert_minutes || 0),
-    offline_alert_email: String(body.offline_alert_email || '').trim(),
+    offline_alert_minutes: alertMinutes,
+    offline_alert_email: body.offline_alert_email !== undefined ? body.offline_alert_email.trim() : '',
     emergency_contact: body.emergency_contact,
     drive_config: body.drive_config ?? null,
     version_code: 0,
@@ -583,7 +1044,39 @@ app.post('/api/admin/devices', requireAuth, async (req, res) => {
 });
 
 app.put('/api/admin/devices/:id', requireAuth, async (req, res) => {
+  if (req.body !== undefined && (!req.body || typeof req.body !== 'object' || Array.isArray(req.body))) {
+    return res.status(400).json({ error: 'Request body must be a JSON object' });
+  }
   const body = req.body || {};
+
+  if (body.name !== undefined) {
+    if (typeof body.name !== 'string') {
+      return res.status(400).json({ error: 'name must be a string' });
+    }
+    if (body.name.trim() === '') {
+      return res.status(400).json({ error: 'name must be a non-empty string' });
+    }
+  }
+  if (body.location !== undefined && typeof body.location !== 'string') {
+    return res.status(400).json({ error: 'location must be a string' });
+  }
+  if (body.offline_alert_email !== undefined && typeof body.offline_alert_email !== 'string') {
+    return res.status(400).json({ error: 'offline_alert_email must be a string' });
+  }
+  if (body.playlist_id !== undefined && body.playlist_id !== null && typeof body.playlist_id !== 'string') {
+    return res.status(400).json({ error: 'playlist_id must be a string or null' });
+  }
+  if (body.drive_config !== undefined && body.drive_config !== null && !isPlainObject(body.drive_config)) {
+    return res.status(400).json({ error: 'drive_config must be an object or null' });
+  }
+
+  const sdError = validateSoundDisplaySettingsInput(body.sound_display_settings);
+  if (sdError) {
+    return res.status(400).json({ error: sdError });
+  }
+  if (body.offline_alert_minutes !== undefined && parseStrictFiniteNumber(body.offline_alert_minutes) === null) {
+    return res.status(400).json({ error: 'offline_alert_minutes must be a finite number' });
+  }
   if (body.playlist_id !== undefined && body.playlist_id !== null && body.playlist_id !== '') {
     const existingPlaylist = await getPlaylistWithItems(body.playlist_id);
     if (!existingPlaylist) {
@@ -637,8 +1130,8 @@ app.post('/api/admin/devices/:id/command', requireAuth, async (req, res) => {
 });
 
 app.post('/api/admin/alerts/check', requireAuth, async (req, res) => {
-  const rawNow = req.body?.now;
-  const now = rawNow !== undefined && Number.isFinite(Number(rawNow)) ? Number(rawNow) : Date.now();
+  const parsedNow = parseStrictFiniteNumber(req.body?.now);
+  const now = parsedNow !== null ? parsedNow : Date.now();
   const result = await evaluateOfflineAlerts({
     db: { listDevices, setDeviceOfflineAlertSent },
     mailer: alertMailer,
@@ -752,16 +1245,60 @@ app.delete('/api/admin/apk/:id', requireAuth, async (req, res) => {
   if (!row) return res.status(404).json({ error: 'APK release not found' });
   await deleteApkRelease(req.params.id);
   if (!row.download_url && !USE_BLOB) {
-    const fullPath = path.join(APK_DIR, row.filename);
+    const fullPath = path.join(getApkDir(), path.basename(row.filename));
     if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
   }
   res.json({ ok: true });
 });
 
 // -------------------- ERROR HANDLER --------------------
+const BUSBOY_PARSE_ERROR_RE =
+  /^(Malformed part header|Unexpected end of form|Unexpected end of file|Part terminated early|Multipart: Boundary not found|Malformed content type|Missing Content-Type|Unsupported content type)/i;
+
+function isMultipartParseError(err) {
+  if (!err || typeof err !== 'object') return false;
+  const msg = typeof err.message === 'string' ? err.message : '';
+  if (BUSBOY_PARSE_ERROR_RE.test(msg)) return true;
+  if (typeof err.stack === 'string' && /[/\\]busboy[/\\]/.test(err.stack) && !err.code) {
+    return true;
+  }
+  return false;
+}
+
+function sanitizeMultipartErrorMessage(err) {
+  const raw = typeof err?.message === 'string' ? err.message.trim() : '';
+  if (!raw) return 'Malformed multipart upload';
+  if (
+    raw.includes(getUploadsDir()) ||
+    raw.includes(getApkDir()) ||
+    /[A-Za-z]:\\/.test(raw) ||
+    /\/(uploads|apks)\//.test(raw)
+  ) {
+    return 'Malformed multipart upload';
+  }
+  return raw;
+}
+
 app.use((err, _req, res, _next) => {
-  console.error('API Error:', err);
-  res.status(500).json({ error: err instanceof Error ? err.message : 'Internal Server Error' });
+  if (err?.name === 'MulterError') {
+    const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+    return res.status(status).json({ error: err.message || 'Upload error' });
+  }
+  if (isMultipartParseError(err)) {
+    return res.status(400).json({ error: sanitizeMultipartErrorMessage(err) });
+  }
+  const status =
+    err instanceof ValidationError ||
+    err instanceof DriveUploadError ||
+    (Number.isInteger(err?.status) && err.status >= 400 && err.status < 600)
+      ? err.status
+      : Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600
+        ? err.statusCode
+        : 500;
+  if (status >= 500) {
+    console.error('API Error:', err);
+  }
+  res.status(status).json({ error: err instanceof Error ? err.message : 'Internal Server Error' });
 });
 
 // -------------------- FRONTEND SPA (Local / Docker) --------------------

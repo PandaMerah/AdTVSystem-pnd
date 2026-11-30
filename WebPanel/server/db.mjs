@@ -13,6 +13,18 @@ function resolveDataDir() {
   );
 }
 
+export function getDataDir() {
+  return resolveDataDir();
+}
+
+export function getUploadsDir() {
+  return path.join(resolveDataDir(), 'uploads');
+}
+
+export function getApkDir() {
+  return path.join(resolveDataDir(), 'apks');
+}
+
 const INITIAL_DATA_DIR = resolveDataDir();
 export const UPLOADS_DIR = path.join(INITIAL_DATA_DIR, 'uploads');
 export const APK_DIR = path.join(INITIAL_DATA_DIR, 'apks');
@@ -23,11 +35,6 @@ const HAS_FIREBASE = Boolean(
 );
 
 export const USE_FIREBASE = HAS_FIREBASE;
-
-if (!USE_FIREBASE || !IS_VERCEL) {
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-  fs.mkdirSync(APK_DIR, { recursive: true });
-}
 
 let firestore = null;
 let sqliteDb = null;
@@ -57,6 +64,25 @@ const SECRET_DRIVE_KEYS = new Set([
   'apiKey',
   'secret',
 ]);
+
+export const ALLOWED_ORIENTATIONS = Object.freeze([
+  'landscape',
+  'portrait',
+  'reverse-landscape',
+  'reverse-portrait',
+]);
+const ALLOWED_ORIENTATION_SET = new Set(ALLOWED_ORIENTATIONS);
+
+export const ALLOWED_PLAYLIST_LAYOUTS = Object.freeze(['fullscreen', 'split', 'lbar']);
+const ALLOWED_PLAYLIST_LAYOUT_SET = new Set(ALLOWED_PLAYLIST_LAYOUTS);
+
+export class ValidationError extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.name = 'ValidationError';
+    this.status = status;
+  }
+}
 
 export const DEFAULT_SOUND_DISPLAY_SETTINGS = Object.freeze({
   volume: 100,
@@ -110,14 +136,42 @@ function normalizeNetworkSettings(val) {
   return isPlainObject(parsed) ? { ...parsed } : {};
 }
 
+export function parseStrictFiniteNumber(raw) {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    if (raw.trim() === '') return null;
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : null;
+  }
+  return null;
+}
+
+function clampPercentage(val, fallback) {
+  const num = parseStrictFiniteNumber(val);
+  if (num === null) return fallback;
+  return Math.min(100, Math.max(0, num));
+}
+
+function nonNegativeNumber(val, fallback = 0) {
+  const num = parseStrictFiniteNumber(val);
+  if (num === null || num < 0) return fallback;
+  return num;
+}
+
 function normalizeSoundDisplaySettings(val) {
   const parsed = safeParseJson(val, {});
   const src = isPlainObject(parsed) ? parsed : {};
+  const orientation =
+    typeof src.orientation === 'string' && ALLOWED_ORIENTATION_SET.has(src.orientation)
+      ? src.orientation
+      : DEFAULT_SOUND_DISPLAY_SETTINGS.orientation;
   return {
-    volume: src.volume !== undefined && Number.isFinite(Number(src.volume)) ? Number(src.volume) : DEFAULT_SOUND_DISPLAY_SETTINGS.volume,
+    volume: clampPercentage(src.volume, DEFAULT_SOUND_DISPLAY_SETTINGS.volume),
     muted: src.muted !== undefined ? Boolean(src.muted) : DEFAULT_SOUND_DISPLAY_SETTINGS.muted,
-    brightness: src.brightness !== undefined && Number.isFinite(Number(src.brightness)) ? Number(src.brightness) : DEFAULT_SOUND_DISPLAY_SETTINGS.brightness,
-    orientation: typeof src.orientation === 'string' && src.orientation ? src.orientation : DEFAULT_SOUND_DISPLAY_SETTINGS.orientation,
+    brightness: clampPercentage(src.brightness, DEFAULT_SOUND_DISPLAY_SETTINGS.brightness),
+    orientation,
   };
 }
 
@@ -216,7 +270,7 @@ function normalizeDevice(raw) {
     network_settings: normalizeNetworkSettings(raw.network_settings),
     sound_display_settings: normalizeSoundDisplaySettings(raw.sound_display_settings),
     working_hours: normalizeWorkingHours(raw.working_hours),
-    offline_alert_minutes: Number(raw.offline_alert_minutes || 0),
+    offline_alert_minutes: nonNegativeNumber(raw.offline_alert_minutes, 0),
     offline_alert_email: String(raw.offline_alert_email ?? ''),
     offline_alert_sent_at:
       raw.offline_alert_sent_at !== null && raw.offline_alert_sent_at !== undefined
@@ -224,7 +278,7 @@ function normalizeDevice(raw) {
         : null,
     emergency_contact: normalizeEmergencyContact(raw.emergency_contact),
     drive_config: normalizeDriveConfig(raw.drive_config),
-    version_code: Number(raw.version_code || 0),
+    version_code: nonNegativeNumber(raw.version_code, 0),
     version_name: String(raw.version_name ?? 'unknown'),
     is_device_owner: raw.is_device_owner ? 1 : 0,
     ip_address: String(raw.ip_address ?? ''),
@@ -232,11 +286,11 @@ function normalizeDevice(raw) {
     orientation: String(raw.orientation ?? ''),
     hardware_version: String(raw.hardware_version ?? ''),
     software_version: String(raw.software_version ?? ''),
-    ram_total_mb: Number(raw.ram_total_mb || 0),
-    ram_free_mb: Number(raw.ram_free_mb || 0),
-    storage_total_mb: Number(raw.storage_total_mb || 0),
-    storage_free_mb: Number(raw.storage_free_mb || 0),
-    uptime_sec: Number(raw.uptime_sec || 0),
+    ram_total_mb: nonNegativeNumber(raw.ram_total_mb, 0),
+    ram_free_mb: nonNegativeNumber(raw.ram_free_mb, 0),
+    storage_total_mb: nonNegativeNumber(raw.storage_total_mb, 0),
+    storage_free_mb: nonNegativeNumber(raw.storage_free_mb, 0),
+    uptime_sec: nonNegativeNumber(raw.uptime_sec, 0),
     current_slide: String(raw.current_slide ?? ''),
     last_seen: Number(raw.last_seen || 0),
   };
@@ -349,6 +403,25 @@ function migrateMediaTableIfNeeded() {
   }
 }
 
+function migrateMediaColumns() {
+  const cols = sqliteDb
+    .prepare('PRAGMA table_info(media)')
+    .all()
+    .map((c) => c.name);
+  const required = [
+    ['embed_url', 'TEXT DEFAULT NULL'],
+    ['storage_account', "TEXT NOT NULL DEFAULT 'local'"],
+    ['storage_provider', "TEXT NOT NULL DEFAULT 'local'"],
+    ['drive_file_id', 'TEXT DEFAULT NULL'],
+    ['screen_id', 'TEXT DEFAULT NULL'],
+  ];
+  for (const [colName, colDef] of required) {
+    if (!cols.includes(colName)) {
+      sqliteDb.exec(`ALTER TABLE media ADD COLUMN ${colName} ${colDef}`);
+    }
+  }
+}
+
 function migrateDevicesTable() {
   const cols = sqliteDb
     .prepare('PRAGMA table_info(devices)')
@@ -456,7 +529,17 @@ export async function ensureDb() {
           filename TEXT,
           mime_type TEXT,
           size_bytes INTEGER DEFAULT 0,
+          embed_url TEXT DEFAULT NULL,
+          storage_account TEXT NOT NULL DEFAULT 'local',
+          storage_provider TEXT NOT NULL DEFAULT 'local',
+          drive_file_id TEXT DEFAULT NULL,
+          screen_id TEXT DEFAULT NULL,
           created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS playlists (
           id TEXT PRIMARY KEY,
@@ -535,6 +618,7 @@ export async function ensureDb() {
       `);
 
       migrateMediaTableIfNeeded();
+      migrateMediaColumns();
       migrateDevicesTable();
 
       const apkCols = sqliteDb
@@ -640,34 +724,167 @@ export async function ensureDb() {
   }
 }
 
+// -------------------- SETTINGS --------------------
+const STANDARD_DRIVE_SETTING_KEY = 'google_drive_standard';
+
+function readEnvDriveConfig() {
+  const raw = process.env.GOOGLE_DRIVE_CONFIG;
+  if (!raw || typeof raw !== 'string') return null;
+  const parsed = safeParseJson(raw, null);
+  return isPlainObject(parsed) ? { ...parsed } : null;
+}
+
+export async function getSetting(key) {
+  const k = String(key);
+  if (USE_FIREBASE) {
+    const doc = await firestore.collection('settings').doc(k).get();
+    if (!doc.exists) return null;
+    const data = doc.data();
+    return data?.value !== undefined ? data.value : null;
+  }
+  const row = sqliteDb.prepare('SELECT value FROM settings WHERE key = ?').get(k);
+  return row ? safeParseJson(row.value, null) : null;
+}
+
+export async function setSetting(key, value) {
+  const k = String(key);
+  const now = Date.now();
+  if (USE_FIREBASE) {
+    await firestore.collection('settings').doc(k).set({
+      key: k,
+      value: value === undefined ? null : value,
+      updated_at: now,
+    });
+    return value === undefined ? null : value;
+  }
+  sqliteDb
+    .prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    )
+    .run(k, JSON.stringify(value === undefined ? null : value), now);
+  return value === undefined ? null : value;
+}
+
+export async function getStandardDriveConfig() {
+  const stored = await getSetting(STANDARD_DRIVE_SETTING_KEY);
+  if (isPlainObject(stored)) {
+    return normalizeDriveConfig(stored);
+  }
+  return normalizeDriveConfig(readEnvDriveConfig());
+}
+
+export async function setStandardDriveConfig(patch) {
+  if (patch === null) {
+    await setSetting(STANDARD_DRIVE_SETTING_KEY, null);
+    return null;
+  }
+  const existing = await getStandardDriveConfig();
+  const merged = mergeDriveConfig(existing, patch);
+  await setSetting(STANDARD_DRIVE_SETTING_KEY, merged);
+  return merged;
+}
+
 // -------------------- MEDIA --------------------
+export function normalizeMedia(row) {
+  if (!row) return null;
+  const embedUrl = row.embed_url ?? row.embedUrl ?? null;
+  const storageAccount = row.storage_account ?? row.storageAccount ?? 'local';
+  const storageProvider =
+    row.storage_provider ?? row.storageProvider ?? (storageAccount === 'local' ? 'local' : storageAccount);
+  return {
+    id: String(row.id),
+    title: String(row.title ?? ''),
+    type: row.type,
+    url: String(row.url ?? ''),
+    filename: row.filename ?? null,
+    mime_type: row.mime_type ?? null,
+    size_bytes: Number(row.size_bytes || 0),
+    embed_url: embedUrl,
+    embedUrl,
+    storage_account: storageAccount,
+    storage_provider: storageProvider,
+    storageProvider,
+    drive_file_id: row.drive_file_id ?? row.driveFileId ?? null,
+    screen_id: row.screen_id ?? row.screenId ?? null,
+    created_at: Number(row.created_at || 0),
+  };
+}
+
 export async function listMedia() {
   if (USE_FIREBASE) {
     const snap = await firestore.collection('media').orderBy('created_at', 'desc').get();
-    return snap.docs.map((d) => d.data());
+    return snap.docs.map((d) => normalizeMedia(d.data()));
   }
-  return sqliteDb.prepare('SELECT * FROM media ORDER BY created_at DESC').all();
+  return sqliteDb
+    .prepare('SELECT * FROM media ORDER BY created_at DESC')
+    .all()
+    .map((row) => normalizeMedia(row));
 }
 
 export async function getMedia(id) {
   if (USE_FIREBASE) {
     const doc = await firestore.collection('media').doc(id).get();
-    return doc.exists ? doc.data() : null;
+    return doc.exists ? normalizeMedia(doc.data()) : null;
   }
-  return sqliteDb.prepare('SELECT * FROM media WHERE id = ?').get(id) || null;
+  const row = sqliteDb.prepare('SELECT * FROM media WHERE id = ?').get(id);
+  return row ? normalizeMedia(row) : null;
 }
 
-export async function createMedia(data) {
+export async function createMedia(data, { ignoreConflict = false } = {}) {
+  const storageAccount = data.storage_account ?? data.storageAccount ?? 'local';
+  const storageProvider =
+    data.storage_provider ?? data.storageProvider ?? (storageAccount === 'local' ? 'local' : storageAccount);
+  const embedUrl = data.embed_url ?? data.embedUrl ?? null;
+  const record = {
+    id: data.id,
+    title: data.title,
+    type: data.type,
+    url: data.url,
+    filename: data.filename ?? null,
+    mime_type: data.mime_type ?? null,
+    size_bytes: Number(data.size_bytes || 0),
+    embed_url: embedUrl,
+    storage_account: storageAccount,
+    storage_provider: storageProvider,
+    drive_file_id: data.drive_file_id ?? data.driveFileId ?? null,
+    screen_id: data.screen_id ?? data.screenId ?? null,
+    created_at: Number(data.created_at || Date.now()),
+  };
   if (USE_FIREBASE) {
-    await firestore.collection('media').doc(data.id).set(data);
-    return data;
+    const docRef = firestore.collection('media').doc(record.id);
+    if (ignoreConflict) {
+      const existing = await docRef.get();
+      if (existing.exists) {
+        return normalizeMedia(existing.data());
+      }
+    }
+    await docRef.set(record);
+    return normalizeMedia(record);
   }
   sqliteDb
     .prepare(
-      'INSERT INTO media (id, title, type, url, filename, mime_type, size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+      `INSERT ${ignoreConflict ? 'OR IGNORE ' : ''}INTO media (
+        id, title, type, url, filename, mime_type, size_bytes,
+        embed_url, storage_account, storage_provider, drive_file_id, screen_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(data.id, data.title, data.type, data.url, data.filename, data.mime_type, data.size_bytes || 0, data.created_at);
-  return getMedia(data.id);
+    .run(
+      record.id,
+      record.title,
+      record.type,
+      record.url,
+      record.filename,
+      record.mime_type,
+      record.size_bytes,
+      record.embed_url,
+      record.storage_account,
+      record.storage_provider,
+      record.drive_file_id,
+      record.screen_id,
+      record.created_at
+    );
+  return getMedia(record.id);
 }
 
 export async function deleteMedia(id) {
@@ -716,6 +933,7 @@ function hydratePlaylist(p, mediaMap) {
     .map((it, idx) => {
       const m = mediaMap.get(it.media_id);
       if (!m) return null;
+      const norm = normalizeMedia(m);
       return {
         id: it.id,
         playlist_id: p.id,
@@ -724,10 +942,16 @@ function hydratePlaylist(p, mediaMap) {
         duration_sec: Number(it.duration_sec || 10),
         transition: it.transition || 'fade',
         muted: it.muted === 0 || it.muted === false ? 0 : 1,
-        title: m.title,
-        type: m.type,
-        url: m.url,
-        mime_type: m.mime_type || null,
+        title: norm.title,
+        type: norm.type,
+        url: norm.embed_url || norm.url,
+        original_url: norm.url,
+        embed_url: norm.embed_url,
+        embedUrl: norm.embed_url,
+        storage_account: norm.storage_account,
+        storage_provider: norm.storage_provider,
+        storageProvider: norm.storage_provider,
+        mime_type: norm.mime_type || null,
       };
     })
     .filter(Boolean);
@@ -744,16 +968,26 @@ export async function getPlaylistWithItems(playlistId) {
   }
   const playlist = sqliteDb.prepare('SELECT * FROM playlists WHERE id = ?').get(playlistId);
   if (!playlist) return null;
-  const items = sqliteDb
+  const rows = sqliteDb
     .prepare(
       `SELECT pi.id, pi.playlist_id, pi.media_id, pi.sort_order, pi.duration_sec, pi.transition, pi.muted,
-              m.title, m.type, m.url, m.mime_type
+              m.title, m.type, m.url, m.mime_type, m.embed_url, m.storage_account, m.storage_provider
        FROM playlist_items pi
        JOIN media m ON m.id = pi.media_id
        WHERE pi.playlist_id = ?
        ORDER BY pi.sort_order ASC`
     )
     .all(playlistId);
+  const items = rows.map((row) => ({
+    ...row,
+    url: row.embed_url || row.url,
+    original_url: row.url,
+    embed_url: row.embed_url ?? null,
+    embedUrl: row.embed_url ?? null,
+    storage_account: row.storage_account || 'local',
+    storage_provider: row.storage_provider || 'local',
+    storageProvider: row.storage_provider || 'local',
+  }));
   return { ...playlist, items };
 }
 
@@ -795,11 +1029,12 @@ export async function updatePlaylist(id, patch) {
     const doc = await ref.get();
     if (!doc.exists) return null;
     const existing = doc.data();
+    const parsedSpeed = parseStrictFiniteNumber(patch.ticker_speed);
     await ref.update({
       name: patch.name ?? existing.name,
       layout: patch.layout ?? existing.layout,
       ticker_text: patch.ticker_text ?? existing.ticker_text,
-      ticker_speed: Number(patch.ticker_speed ?? existing.ticker_speed),
+      ticker_speed: parsedSpeed !== null ? parsedSpeed : existing.ticker_speed,
       bg_color: patch.bg_color ?? existing.bg_color,
       accent_color: patch.accent_color ?? existing.accent_color,
       show_clock: patch.show_clock !== undefined ? (patch.show_clock ? 1 : 0) : existing.show_clock,
@@ -815,6 +1050,7 @@ export async function updatePlaylist(id, patch) {
 
   const existing = sqliteDb.prepare('SELECT * FROM playlists WHERE id = ?').get(id);
   if (!existing) return null;
+  const parsedSpeed = parseStrictFiniteNumber(patch.ticker_speed);
   sqliteDb
     .prepare(
       `UPDATE playlists SET
@@ -828,7 +1064,7 @@ export async function updatePlaylist(id, patch) {
       patch.name ?? existing.name,
       patch.layout ?? existing.layout,
       patch.ticker_text ?? existing.ticker_text,
-      Number(patch.ticker_speed ?? existing.ticker_speed),
+      parsedSpeed !== null ? parsedSpeed : existing.ticker_speed,
       patch.bg_color ?? existing.bg_color,
       patch.accent_color ?? existing.accent_color,
       patch.show_clock !== undefined ? (patch.show_clock ? 1 : 0) : existing.show_clock,
@@ -844,21 +1080,78 @@ export async function updatePlaylist(id, patch) {
 }
 
 export async function replacePlaylistItems(playlistId, items) {
+  if (!Array.isArray(items)) {
+    throw new ValidationError('items must be an array', 400);
+  }
+
   const rev = crypto.randomUUID().slice(0, 8);
   const now = Date.now();
-  const normalized = items.map((item, idx) => ({
-    id: item.id || `item-${crypto.randomUUID().slice(0, 8)}`,
-    media_id: item.media_id,
-    sort_order: idx,
-    duration_sec: Math.max(2, Number(item.duration_sec || 10)),
-    transition: ['fade', 'slide', 'zoom', 'none'].includes(item.transition) ? item.transition : 'fade',
-    muted: item.muted === false || item.muted === 0 ? 0 : 1,
-  }));
+  const seenIds = new Set();
+
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    if (!isPlainObject(item)) {
+      throw new ValidationError(`Item at index ${idx} must be an object`, 400);
+    }
+    if (item.id !== undefined) {
+      if (typeof item.id !== 'string' || item.id.trim() === '') {
+        throw new ValidationError(`Item at index ${idx} has invalid id`, 400);
+      }
+      const trimmedId = item.id.trim();
+      if (seenIds.has(trimmedId)) {
+        throw new ValidationError(`Duplicate item id: ${trimmedId}`, 400);
+      }
+      seenIds.add(trimmedId);
+    }
+  }
+
+  const normalized = items.map((item, idx) => {
+    const mediaId = typeof item.media_id === 'string' ? item.media_id.trim() : '';
+    if (!mediaId) {
+      throw new ValidationError(`Item at index ${idx} is missing a valid non-empty media_id`, 400);
+    }
+
+    let durationSec = 10;
+    if (item.duration_sec !== undefined && item.duration_sec !== null && item.duration_sec !== '') {
+      const parsedDur = parseStrictFiniteNumber(item.duration_sec);
+      if (parsedDur === null) {
+        throw new ValidationError(`Item at index ${idx} has invalid duration_sec`, 400);
+      }
+      durationSec = Math.max(2, Math.round(parsedDur));
+    }
+
+    let itemId;
+    if (item.id !== undefined) {
+      itemId = item.id.trim();
+    } else {
+      do {
+        itemId = `item-${crypto.randomUUID().slice(0, 8)}`;
+      } while (seenIds.has(itemId));
+      seenIds.add(itemId);
+    }
+
+    return {
+      id: itemId,
+      media_id: mediaId,
+      sort_order: idx,
+      duration_sec: durationSec,
+      transition: ['fade', 'slide', 'zoom', 'none'].includes(item.transition) ? item.transition : 'fade',
+      muted: item.muted === false || item.muted === 0 ? 0 : 1,
+    };
+  });
+
+  const uniqueMediaIds = [...new Set(normalized.map((it) => it.media_id))];
 
   if (USE_FIREBASE) {
     const ref = firestore.collection('playlists').doc(playlistId);
     const doc = await ref.get();
     if (!doc.exists) return null;
+    for (const mediaId of uniqueMediaIds) {
+      const m = await getMedia(mediaId);
+      if (!m) {
+        throw new ValidationError(`Media item not found: ${mediaId}`, 400);
+      }
+    }
     await ref.update({ items: normalized, revision: rev, updated_at: now });
     return getPlaylistWithItems(playlistId);
   }
@@ -867,6 +1160,26 @@ export async function replacePlaylistItems(playlistId, items) {
   if (!existing) return null;
   sqliteDb.exec('BEGIN');
   try {
+    const checkMediaStmt = sqliteDb.prepare('SELECT id FROM media WHERE id = ?');
+    for (const mediaId of uniqueMediaIds) {
+      if (!checkMediaStmt.get(mediaId)) {
+        throw new ValidationError(`Media item not found: ${mediaId}`, 400);
+      }
+    }
+    const checkCrossPlaylistCollisionStmt = sqliteDb.prepare(
+      'SELECT playlist_id FROM playlist_items WHERE id = ? AND playlist_id != ?'
+    );
+    const checkAnyItemIdStmt = sqliteDb.prepare('SELECT id FROM playlist_items WHERE id = ?');
+    for (const it of normalized) {
+      if (checkCrossPlaylistCollisionStmt.get(it.id, playlistId)) {
+        let freshId;
+        do {
+          freshId = `item-${crypto.randomUUID().slice(0, 8)}`;
+        } while (seenIds.has(freshId) || checkAnyItemIdStmt.get(freshId));
+        seenIds.add(freshId);
+        it.id = freshId;
+      }
+    }
     sqliteDb.prepare('DELETE FROM playlist_items WHERE playlist_id = ?').run(playlistId);
     const ins = sqliteDb.prepare(
       'INSERT INTO playlist_items (id, playlist_id, media_id, sort_order, duration_sec, transition, muted) VALUES (?, ?, ?, ?, ?, ?, ?)'
@@ -1022,7 +1335,7 @@ export async function createDevice(data) {
   return getDevice(record.id);
 }
 
-function mergeDriveConfig(existingDrive, patchDrive) {
+export function mergeDriveConfig(existingDrive, patchDrive) {
   if (patchDrive === null) return null;
   if (patchDrive === undefined) return existingDrive ?? null;
   const incoming = normalizeDriveConfig(patchDrive);
@@ -1071,7 +1384,10 @@ export async function updateDevice(id, patch = {}) {
         : existing.working_hours,
     offline_alert_minutes:
       patch.offline_alert_minutes !== undefined
-        ? Math.max(0, Number(patch.offline_alert_minutes || 0))
+        ? (() => {
+            const parsedAlert = parseStrictFiniteNumber(patch.offline_alert_minutes);
+            return parsedAlert !== null ? Math.max(0, parsedAlert) : existing.offline_alert_minutes;
+          })()
         : existing.offline_alert_minutes,
     offline_alert_email:
       patch.offline_alert_email !== undefined
@@ -1497,12 +1813,10 @@ export async function upsertDeviceHeartbeat(deviceId, data = {}) {
     };
 
     const pickFiniteNumber = (camel, snake, fallback) => {
+      const safeFallback = nonNegativeNumber(fallback, 0);
       const raw = data[camel] !== undefined ? data[camel] : data[snake];
-      if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') {
-        return Number(fallback ?? 0);
-      }
-      const num = Number(raw);
-      return Number.isFinite(num) ? num : Number(fallback ?? 0);
+      const num = parseStrictFiniteNumber(raw);
+      return num !== null && num >= 0 ? num : safeFallback;
     };
 
     const pickString = (camel, snake, fallback) => {
