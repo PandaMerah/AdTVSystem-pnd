@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AdTV-System — Runtime Server Configuration</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: #0b1120;
+      color: #e2e8f0;
+      display: flex;
+      min-height: 100vh;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    main {
+      max-width: 680px;
+      width: 100%;
+      background: #111827;
+      border: 1px solid #1f2937;
+      border-radius: 16px;
+      padding: 28px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(16, 185, 129, 0.15);
+      color: #34d399;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+    h1 { margin: 12px 0 8px; font-size: 24px; }
+    p { color: #94a3b8; line-height: 1.6; }
+    a { color: #60a5fa; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    pre {
+      background: #020617;
+      border: 1px solid #1e293b;
+      border-radius: 10px;
+      padding: 16px;
+      overflow-x: auto;
+      font-size: 13px;
+      color: #a5f3fc;
+    }
+    .meta { font-size: 13px; color: #64748b; margin-top: 16px; }
+  </style>
+</head>
+<body>
+  <main>
+    <span class="badge">GitHub Pages Config Endpoint</span>
+    <h1>AdTV-System Kiosk Configuration</h1>
+    <p>
+      This static GitHub Pages site publishes the runtime backend URL consumed by the
+      <strong>AdTV Kiosk</strong> Android TV application so the target server can be updated
+      without rebuilding or reinstalling the APK.
+    </p>
+    <p>
+      JSON endpoint: <a href="./config.json"><code>./config.json</code></a>
+    </p>
+    <pre id="config-preview">{
+  "serverUrl": "https://adtv-system-pnd.vercel.app/",
+  "fallbackServerUrl": "https://adtv-system-pnd.vercel.app/",
+  "updatedAt": "2026-11-30T00:00:00Z"
+}</pre>
+    <p class="meta" id="status-note">
+      Default backend URL: <code>https://adtv-system-pnd.vercel.app/</code>
+    </p>
+  </main>
+  <script>
+    fetch('./config.json', { cache: 'no-store' })
+      .then((res) => {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      })
+      .then((data) => {
+        document.getElementById('config-preview').textContent = JSON.stringify(data, null, 2);
+        document.getElementById('status-note').textContent =
+          'Live config loaded — active serverUrl: ' + (data.serverUrl || 'N/A');
+      })
+      .catch(() => {
+        // Keep embedded default preview when opened directly via file://
+      });
+  </script>
+</body>
+</html>

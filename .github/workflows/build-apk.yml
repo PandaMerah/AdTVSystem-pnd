@@ -27,13 +27,14 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.10.2'
 
-      - name: Build Debug & Release APKs
+      - name: Run Unit Tests & Build Debug/Release APKs
         env:
-          ADTV_SERVER_URL: ${{ vars.ADTV_SERVER_URL }}
-        run: gradle assembleDebug assembleRelease
+          ADTV_SERVER_URL: ${{ vars.ADTV_SERVER_URL || 'https://adtv-system-pnd.vercel.app/' }}
+          ADTV_CONFIG_URL: ${{ vars.ADTV_CONFIG_URL || 'https://pandamerah.github.io/AdTVSystem-pnd/config.json' }}
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleDebug assembleRelease
 
       - name: Upload APK Artifacts
         uses: actions/upload-artifact@v4

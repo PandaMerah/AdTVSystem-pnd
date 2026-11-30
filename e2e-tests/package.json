@@ -1,0 +1,15 @@
+{
+  "name": "adtv-e2e-tests",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Opaque-box 4-tier E2E test suite for AdTV-System (zero external runtime dependencies)",
+  "scripts": {
+    "test": "node run.mjs --tier=all",
+    "test:tier1": "node run.mjs --tier=1",
+    "test:tier2": "node run.mjs --tier=2",
+    "test:tier3": "node run.mjs --tier=3",
+    "test:tier4": "node run.mjs --tier=4",
+    "self-check": "node run.mjs --tier=all --self-check"
+  }
+}

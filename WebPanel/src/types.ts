@@ -1,6 +1,70 @@
 export type MediaType = 'image' | 'video' | 'web';
+export type ExtendedMediaType = MediaType | 'document' | 'youtube' | 'tiktok' | 'instagram';
 export type LayoutType = 'fullscreen' | 'split' | 'lbar';
 export type TransitionType = 'fade' | 'slide' | 'zoom' | 'none';
+
+export interface NetworkSettings {
+  mode?: 'dhcp' | 'static' | string;
+  wifiSsid?: string;
+  ipAddress?: string;
+  gateway?: string;
+  dns?: string;
+  proxyUrl?: string;
+}
+
+export interface SoundDisplaySettings {
+  volume: number;
+  muted: boolean;
+  brightness: number;
+  orientation: 'landscape' | 'portrait' | 'reverse-landscape' | 'reverse-portrait' | string;
+}
+
+export interface WorkingHoursConfig {
+  enabled: boolean;
+  start: string;
+  end: string;
+  days: number[];
+  timezone: string;
+}
+
+export interface EmergencyContact {
+  enabled: boolean;
+  name: string;
+  phone: string;
+  email: string;
+  message: string;
+}
+
+export interface DriveConfigSummary {
+  enabled?: boolean;
+  mode?: 'screen' | 'standard' | string;
+  email?: string;
+  folderId?: string;
+  clientId?: string;
+  clientSecret?: string;
+  refreshToken?: string;
+  accessToken?: string;
+  privateKey?: string;
+  serviceAccountJson?: string;
+}
+
+export interface DashboardStats {
+  total: number;
+  online: number;
+  offline: number;
+  registered: number;
+  unregistered: number;
+}
+
+export interface PlayerRevision {
+  registered: boolean;
+  playlistId: string | null;
+  revision: string;
+  settingsRevision: number;
+  powerOn: boolean;
+  reloadAt: number;
+  apkCheckAt: number;
+}
 
 export interface MediaItem {
   id: string;
@@ -50,11 +114,35 @@ export interface Device {
   name: string;
   location: string;
   playlist_id: string | null;
+  registered?: number;
+  registration_code?: string | null;
+  registered_at?: number | null;
+  registered_by?: string | null;
+  power_on?: number;
+  reload_at?: number;
+  apk_check_at?: number;
+  settings_revision?: number;
+  network_settings?: NetworkSettings;
+  sound_display_settings?: SoundDisplaySettings;
+  working_hours?: WorkingHoursConfig;
+  offline_alert_minutes?: number;
+  offline_alert_email?: string;
+  offline_alert_sent_at?: number | null;
+  emergency_contact?: EmergencyContact;
+  drive_config?: DriveConfigSummary | null;
   version_code: number;
   version_name: string;
   is_device_owner: number;
   ip_address: string;
   resolution: string;
+  orientation?: string;
+  hardware_version?: string;
+  software_version?: string;
+  ram_total_mb?: number;
+  ram_free_mb?: number;
+  storage_total_mb?: number;
+  storage_free_mb?: number;
+  uptime_sec?: number;
   current_slide: string;
   last_seen: number;
   online?: boolean;
@@ -75,7 +163,20 @@ export interface ApkRelease {
 }
 
 export interface PlayerConfig {
+  registered?: boolean;
+  registrationCode?: string | null;
   device: Device;
   playlist: Playlist | null;
+  emergencyContact?: EmergencyContact;
   serverTime: number;
+}
+
+export interface DashboardResponse {
+  stats: DashboardStats;
+  devices: Device[];
+  counts: {
+    playlists: number;
+    media: number;
+    apks: number;
+  };
 }

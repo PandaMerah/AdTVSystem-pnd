@@ -5,12 +5,17 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const IS_VERCEL = Boolean(process.env.VERCEL);
-const DATA_DIR =
-  process.env.DATA_DIR ||
-  (IS_VERCEL ? path.join('/tmp', 'adtv-data') : path.join(__dirname, '..', 'data'));
 
-export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
-export const APK_DIR = path.join(DATA_DIR, 'apks');
+function resolveDataDir() {
+  return (
+    process.env.DATA_DIR ||
+    (IS_VERCEL ? path.join('/tmp', 'adtv-data') : path.join(__dirname, '..', 'data'))
+  );
+}
+
+const INITIAL_DATA_DIR = resolveDataDir();
+export const UPLOADS_DIR = path.join(INITIAL_DATA_DIR, 'uploads');
+export const APK_DIR = path.join(INITIAL_DATA_DIR, 'apks');
 
 const HAS_FIREBASE = Boolean(
   process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
@@ -19,16 +24,263 @@ const HAS_FIREBASE = Boolean(
 
 export const USE_FIREBASE = HAS_FIREBASE;
 
-if (!USE_FIREBASE) {
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-  fs.mkdirSync(APK_DIR, { recursive: true });
-} else if (!IS_VERCEL) {
+if (!USE_FIREBASE || !IS_VERCEL) {
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
   fs.mkdirSync(APK_DIR, { recursive: true });
 }
 
 let firestore = null;
 let sqliteDb = null;
+let initPromise = null;
+const deviceQueues = new Map();
+
+function withDeviceLock(deviceId, fn) {
+  const key = String(deviceId);
+  const prev = deviceQueues.get(key) || Promise.resolve();
+  const run = prev.then(() => fn());
+  const tail = run.catch(() => {}).finally(() => {
+    if (deviceQueues.get(key) === tail) {
+      deviceQueues.delete(key);
+    }
+  });
+  deviceQueues.set(key, tail);
+  return run;
+}
+
+const REGISTRATION_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const SECRET_DRIVE_KEYS = new Set([
+  'clientSecret',
+  'refreshToken',
+  'accessToken',
+  'privateKey',
+  'serviceAccountJson',
+  'apiKey',
+  'secret',
+]);
+
+export const DEFAULT_SOUND_DISPLAY_SETTINGS = Object.freeze({
+  volume: 100,
+  muted: false,
+  brightness: 100,
+  orientation: 'landscape',
+});
+
+export const DEFAULT_WORKING_HOURS = Object.freeze({
+  enabled: false,
+  start: '08:00',
+  end: '22:00',
+  days: [1, 2, 3, 4, 5, 6, 7],
+  timezone: 'UTC',
+});
+
+export const DEFAULT_EMERGENCY_CONTACT = Object.freeze({
+  enabled: false,
+  name: '',
+  phone: '',
+  email: '',
+  message: '',
+});
+
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function safeParseJson(val, fallback) {
+  if (val === null || val === undefined || val === '') return fallback;
+  if (typeof val === 'string') {
+    try {
+      return JSON.parse(val);
+    } catch {
+      return fallback;
+    }
+  }
+  return val;
+}
+
+function stripUndefined(obj) {
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+function normalizeNetworkSettings(val) {
+  const parsed = safeParseJson(val, {});
+  return isPlainObject(parsed) ? { ...parsed } : {};
+}
+
+function normalizeSoundDisplaySettings(val) {
+  const parsed = safeParseJson(val, {});
+  const src = isPlainObject(parsed) ? parsed : {};
+  return {
+    volume: src.volume !== undefined && Number.isFinite(Number(src.volume)) ? Number(src.volume) : DEFAULT_SOUND_DISPLAY_SETTINGS.volume,
+    muted: src.muted !== undefined ? Boolean(src.muted) : DEFAULT_SOUND_DISPLAY_SETTINGS.muted,
+    brightness: src.brightness !== undefined && Number.isFinite(Number(src.brightness)) ? Number(src.brightness) : DEFAULT_SOUND_DISPLAY_SETTINGS.brightness,
+    orientation: typeof src.orientation === 'string' && src.orientation ? src.orientation : DEFAULT_SOUND_DISPLAY_SETTINGS.orientation,
+  };
+}
+
+function normalizeWorkingHours(val) {
+  const parsed = safeParseJson(val, {});
+  const src = isPlainObject(parsed) ? parsed : {};
+  return {
+    enabled: src.enabled !== undefined ? Boolean(src.enabled) : DEFAULT_WORKING_HOURS.enabled,
+    start: typeof src.start === 'string' && src.start ? src.start : DEFAULT_WORKING_HOURS.start,
+    end: typeof src.end === 'string' && src.end ? src.end : DEFAULT_WORKING_HOURS.end,
+    days: Array.isArray(src.days) ? src.days.map((d) => Number(d)).filter((d) => Number.isInteger(d) && d >= 1 && d <= 7) : [...DEFAULT_WORKING_HOURS.days],
+    timezone: typeof src.timezone === 'string' && src.timezone ? src.timezone : DEFAULT_WORKING_HOURS.timezone,
+  };
+}
+
+function normalizeEmergencyContact(val) {
+  const parsed = safeParseJson(val, {});
+  const src = isPlainObject(parsed) ? parsed : {};
+  return {
+    enabled: Boolean(src.enabled),
+    name: String(src.name || ''),
+    phone: String(src.phone || ''),
+    email: String(src.email || ''),
+    message: String(src.message || ''),
+  };
+}
+
+function normalizeDriveConfig(val) {
+  if (val === null || val === undefined || val === '') return null;
+  const parsed = safeParseJson(val, null);
+  return isPlainObject(parsed) ? { ...parsed } : null;
+}
+
+export function normalizeRegistrationCode(code) {
+  return String(code || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]+/g, '');
+}
+
+export function maskDriveConfig(cfg) {
+  const normalized = normalizeDriveConfig(cfg);
+  if (!normalized) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(normalized)) {
+    if (SECRET_DRIVE_KEYS.has(k)) {
+      if (v !== undefined && v !== null && String(v).length > 0) {
+        out[k] = '***';
+      }
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export function sanitizeDeviceForApi(device) {
+  if (!device) return null;
+  const norm = normalizeDevice(device);
+  return {
+    ...norm,
+    drive_config: maskDriveConfig(norm.drive_config),
+  };
+}
+
+export function sanitizeDeviceForPlayer(device) {
+  if (!device) return null;
+  const norm = normalizeDevice(device);
+  const {
+    drive_config: _driveConfig,
+    offline_alert_minutes: _alertMinutes,
+    offline_alert_email: _alertEmail,
+    offline_alert_sent_at: _alertSentAt,
+    ...playerSafe
+  } = norm;
+  return playerSafe;
+}
+
+function normalizeDevice(raw) {
+  if (!raw) return null;
+  const regCodeRaw = raw.registration_code;
+  const regCode = regCodeRaw ? normalizeRegistrationCode(regCodeRaw) : null;
+  return {
+    id: String(raw.id),
+    name: String(raw.name ?? raw.id),
+    location: String(raw.location ?? ''),
+    playlist_id: raw.playlist_id ? String(raw.playlist_id) : null,
+    registered: raw.registered ? 1 : 0,
+    registration_code: regCode || null,
+    registered_at: raw.registered_at !== null && raw.registered_at !== undefined ? Number(raw.registered_at) : null,
+    registered_by: raw.registered_by !== null && raw.registered_by !== undefined ? String(raw.registered_by) : null,
+    power_on: raw.power_on === 0 || raw.power_on === false ? 0 : 1,
+    reload_at: Number(raw.reload_at || 0),
+    apk_check_at: Number(raw.apk_check_at || 0),
+    settings_revision: Number(raw.settings_revision || 1),
+    network_settings: normalizeNetworkSettings(raw.network_settings),
+    sound_display_settings: normalizeSoundDisplaySettings(raw.sound_display_settings),
+    working_hours: normalizeWorkingHours(raw.working_hours),
+    offline_alert_minutes: Number(raw.offline_alert_minutes || 0),
+    offline_alert_email: String(raw.offline_alert_email ?? ''),
+    offline_alert_sent_at:
+      raw.offline_alert_sent_at !== null && raw.offline_alert_sent_at !== undefined
+        ? Number(raw.offline_alert_sent_at)
+        : null,
+    emergency_contact: normalizeEmergencyContact(raw.emergency_contact),
+    drive_config: normalizeDriveConfig(raw.drive_config),
+    version_code: Number(raw.version_code || 0),
+    version_name: String(raw.version_name ?? 'unknown'),
+    is_device_owner: raw.is_device_owner ? 1 : 0,
+    ip_address: String(raw.ip_address ?? ''),
+    resolution: String(raw.resolution ?? ''),
+    orientation: String(raw.orientation ?? ''),
+    hardware_version: String(raw.hardware_version ?? ''),
+    software_version: String(raw.software_version ?? ''),
+    ram_total_mb: Number(raw.ram_total_mb || 0),
+    ram_free_mb: Number(raw.ram_free_mb || 0),
+    storage_total_mb: Number(raw.storage_total_mb || 0),
+    storage_free_mb: Number(raw.storage_free_mb || 0),
+    uptime_sec: Number(raw.uptime_sec || 0),
+    current_slide: String(raw.current_slide ?? ''),
+    last_seen: Number(raw.last_seen || 0),
+  };
+}
+
+function buildDeviceRecord(data) {
+  return normalizeDevice({
+    id: data.id,
+    name: data.name ?? data.id,
+    location: data.location ?? '',
+    playlist_id: data.playlist_id ?? null,
+    registered: data.registered ? 1 : 0,
+    registration_code: data.registration_code ?? null,
+    registered_at: data.registered_at ?? null,
+    registered_by: data.registered_by ?? null,
+    power_on: data.power_on === 0 || data.power_on === false ? 0 : 1,
+    reload_at: data.reload_at ?? 0,
+    apk_check_at: data.apk_check_at ?? 0,
+    settings_revision: data.settings_revision ?? 1,
+    network_settings: data.network_settings ?? {},
+    sound_display_settings: data.sound_display_settings ?? DEFAULT_SOUND_DISPLAY_SETTINGS,
+    working_hours: data.working_hours ?? DEFAULT_WORKING_HOURS,
+    offline_alert_minutes: data.offline_alert_minutes ?? 0,
+    offline_alert_email: data.offline_alert_email ?? '',
+    offline_alert_sent_at: data.offline_alert_sent_at ?? null,
+    emergency_contact: data.emergency_contact ?? DEFAULT_EMERGENCY_CONTACT,
+    drive_config: data.drive_config ?? null,
+    version_code: data.version_code ?? 0,
+    version_name: data.version_name ?? 'unknown',
+    is_device_owner: data.is_device_owner ? 1 : 0,
+    ip_address: data.ip_address ?? '',
+    resolution: data.resolution ?? '',
+    orientation: data.orientation ?? '',
+    hardware_version: data.hardware_version ?? '',
+    software_version: data.software_version ?? '',
+    ram_total_mb: data.ram_total_mb ?? 0,
+    ram_free_mb: data.ram_free_mb ?? 0,
+    storage_total_mb: data.storage_total_mb ?? 0,
+    storage_free_mb: data.storage_free_mb ?? 0,
+    uptime_sec: data.uptime_sec ?? 0,
+    current_slide: data.current_slide ?? '',
+    last_seen: data.last_seen ?? 0,
+  });
+}
 
 function createDemoSvgDataUri(title, subtitle, gradStart, gradEnd) {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
@@ -47,7 +299,123 @@ function createDemoSvgDataUri(title, subtitle, gradStart, gradEnd) {
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
 }
 
-let initPromise = null;
+function migrateMediaTableIfNeeded() {
+  const row = sqliteDb
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'media'")
+    .get();
+  const mediaSql = row?.sql || '';
+  const hasAllTypes =
+    mediaSql.includes("'document'") &&
+    mediaSql.includes("'youtube'") &&
+    mediaSql.includes("'tiktok'") &&
+    mediaSql.includes("'instagram'");
+
+  if (hasAllTypes) return;
+
+  sqliteDb.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    sqliteDb.exec('BEGIN;');
+    sqliteDb.exec(`
+      CREATE TABLE media_new (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        type TEXT NOT NULL CHECK(type IN ('image', 'video', 'document', 'web', 'youtube', 'tiktok', 'instagram')),
+        url TEXT NOT NULL,
+        filename TEXT,
+        mime_type TEXT,
+        size_bytes INTEGER DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+      INSERT INTO media_new (id, title, type, url, filename, mime_type, size_bytes, created_at)
+      SELECT id, title, type, url, filename, mime_type, size_bytes, created_at FROM media;
+      DROP TABLE media;
+      ALTER TABLE media_new RENAME TO media;
+      COMMIT;
+    `);
+  } catch (err) {
+    try {
+      sqliteDb.exec('ROLLBACK;');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  } finally {
+    sqliteDb.exec('PRAGMA foreign_keys = ON;');
+  }
+
+  const fkIssues = sqliteDb.prepare('PRAGMA foreign_key_check').all();
+  if (fkIssues.length > 0) {
+    throw new Error(`Foreign key check failed after media migration: ${JSON.stringify(fkIssues)}`);
+  }
+}
+
+function migrateDevicesTable() {
+  const cols = sqliteDb
+    .prepare('PRAGMA table_info(devices)')
+    .all()
+    .map((c) => c.name);
+  const hadRegisteredCol = cols.includes('registered');
+
+  const requiredColumns = [
+    ['reload_at', 'INTEGER DEFAULT 0'],
+    ['apk_check_at', 'INTEGER DEFAULT 0'],
+    ['registered', 'INTEGER NOT NULL DEFAULT 0'],
+    ['registration_code', 'TEXT DEFAULT NULL'],
+    ['registered_at', 'INTEGER DEFAULT NULL'],
+    ['registered_by', 'TEXT DEFAULT NULL'],
+    ['power_on', 'INTEGER NOT NULL DEFAULT 1'],
+    ['settings_revision', 'INTEGER NOT NULL DEFAULT 1'],
+    ['network_settings', "TEXT NOT NULL DEFAULT '{}'"],
+    [
+      'sound_display_settings',
+      `TEXT NOT NULL DEFAULT '${JSON.stringify(DEFAULT_SOUND_DISPLAY_SETTINGS)}'`,
+    ],
+    ['working_hours', `TEXT NOT NULL DEFAULT '${JSON.stringify(DEFAULT_WORKING_HOURS)}'`],
+    ['offline_alert_minutes', 'INTEGER NOT NULL DEFAULT 0'],
+    ['offline_alert_email', "TEXT NOT NULL DEFAULT ''"],
+    ['offline_alert_sent_at', 'INTEGER DEFAULT NULL'],
+    ['emergency_contact', `TEXT NOT NULL DEFAULT '${JSON.stringify(DEFAULT_EMERGENCY_CONTACT)}'`],
+    ['drive_config', 'TEXT DEFAULT NULL'],
+    ['ram_total_mb', 'INTEGER DEFAULT 0'],
+    ['ram_free_mb', 'INTEGER DEFAULT 0'],
+    ['storage_total_mb', 'INTEGER DEFAULT 0'],
+    ['storage_free_mb', 'INTEGER DEFAULT 0'],
+    ['uptime_sec', 'INTEGER DEFAULT 0'],
+    ['software_version', "TEXT DEFAULT ''"],
+    ['orientation', "TEXT DEFAULT ''"],
+    ['hardware_version', "TEXT DEFAULT ''"],
+  ];
+
+  for (const [colName, colDef] of requiredColumns) {
+    if (!cols.includes(colName)) {
+      sqliteDb.exec(`ALTER TABLE devices ADD COLUMN ${colName} ${colDef}`);
+    }
+  }
+
+  sqliteDb.exec('CREATE INDEX IF NOT EXISTS idx_devices_registration_code ON devices(registration_code)');
+
+  if (!hadRegisteredCol) {
+    sqliteDb
+      .prepare(
+        "UPDATE devices SET registered = 1, registered_at = COALESCE(registered_at, ?), registered_by = COALESCE(registered_by, 'legacy') WHERE registered = 0"
+      )
+      .run(Date.now());
+  }
+}
+
+export function closeDb() {
+  if (sqliteDb) {
+    try {
+      sqliteDb.close();
+    } catch {
+      // ignore close errors
+    }
+    sqliteDb = null;
+  }
+  firestore = null;
+  initPromise = null;
+  deviceQueues.clear();
+}
 
 export async function ensureDb() {
   if (initPromise) return initPromise;
@@ -69,16 +437,21 @@ export async function ensureDb() {
         firestore = getFirestore();
       }
     } else {
+      const dataDir = resolveDataDir();
+      fs.mkdirSync(path.join(dataDir, 'uploads'), { recursive: true });
+      fs.mkdirSync(path.join(dataDir, 'apks'), { recursive: true });
+
       if (!sqliteDb) {
         const { DatabaseSync } = await import('node:sqlite');
-        sqliteDb = new DatabaseSync(path.join(DATA_DIR, 'adtv.db'));
+        sqliteDb = new DatabaseSync(path.join(dataDir, 'adtv.db'));
         sqliteDb.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
       }
+
       sqliteDb.exec(`
         CREATE TABLE IF NOT EXISTS media (
           id TEXT PRIMARY KEY,
           title TEXT NOT NULL,
-          type TEXT NOT NULL CHECK(type IN ('image', 'video', 'web')),
+          type TEXT NOT NULL CHECK(type IN ('image', 'video', 'document', 'web', 'youtube', 'tiktok', 'instagram')),
           url TEXT NOT NULL,
           filename TEXT,
           mime_type TEXT,
@@ -115,15 +488,37 @@ export async function ensureDb() {
           name TEXT NOT NULL,
           location TEXT NOT NULL DEFAULT '',
           playlist_id TEXT REFERENCES playlists(id) ON DELETE SET NULL,
+          registered INTEGER NOT NULL DEFAULT 0,
+          registration_code TEXT DEFAULT NULL,
+          registered_at INTEGER DEFAULT NULL,
+          registered_by TEXT DEFAULT NULL,
+          power_on INTEGER NOT NULL DEFAULT 1,
+          reload_at INTEGER DEFAULT 0,
+          apk_check_at INTEGER DEFAULT 0,
+          settings_revision INTEGER NOT NULL DEFAULT 1,
+          network_settings TEXT NOT NULL DEFAULT '{}',
+          sound_display_settings TEXT NOT NULL DEFAULT '{"volume":100,"muted":false,"brightness":100,"orientation":"landscape"}',
+          working_hours TEXT NOT NULL DEFAULT '{"enabled":false,"start":"08:00","end":"22:00","days":[1,2,3,4,5,6,7],"timezone":"UTC"}',
+          offline_alert_minutes INTEGER NOT NULL DEFAULT 0,
+          offline_alert_email TEXT NOT NULL DEFAULT '',
+          offline_alert_sent_at INTEGER DEFAULT NULL,
+          emergency_contact TEXT NOT NULL DEFAULT '{"enabled":false,"name":"","phone":"","email":"","message":""}',
+          drive_config TEXT DEFAULT NULL,
           version_code INTEGER DEFAULT 0,
           version_name TEXT DEFAULT 'unknown',
           is_device_owner INTEGER DEFAULT 0,
           ip_address TEXT DEFAULT '',
           resolution TEXT DEFAULT '',
+          orientation TEXT DEFAULT '',
+          hardware_version TEXT DEFAULT '',
+          software_version TEXT DEFAULT '',
+          ram_total_mb INTEGER DEFAULT 0,
+          ram_free_mb INTEGER DEFAULT 0,
+          storage_total_mb INTEGER DEFAULT 0,
+          storage_free_mb INTEGER DEFAULT 0,
+          uptime_sec INTEGER DEFAULT 0,
           current_slide TEXT DEFAULT '',
-          last_seen INTEGER DEFAULT 0,
-          reload_at INTEGER DEFAULT 0,
-          apk_check_at INTEGER DEFAULT 0
+          last_seen INTEGER DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS apk_releases (
           id TEXT PRIMARY KEY,
@@ -138,11 +533,17 @@ export async function ensureDb() {
           created_at INTEGER NOT NULL
         );
       `);
-      const cols = sqliteDb.prepare('PRAGMA table_info(devices)').all().map((c) => c.name);
-      if (!cols.includes('reload_at')) sqliteDb.exec('ALTER TABLE devices ADD COLUMN reload_at INTEGER DEFAULT 0');
-      if (!cols.includes('apk_check_at')) sqliteDb.exec('ALTER TABLE devices ADD COLUMN apk_check_at INTEGER DEFAULT 0');
-      const apkCols = sqliteDb.prepare('PRAGMA table_info(apk_releases)').all().map((c) => c.name);
-      if (!apkCols.includes('download_url')) sqliteDb.exec('ALTER TABLE apk_releases ADD COLUMN download_url TEXT');
+
+      migrateMediaTableIfNeeded();
+      migrateDevicesTable();
+
+      const apkCols = sqliteDb
+        .prepare('PRAGMA table_info(apk_releases)')
+        .all()
+        .map((c) => c.name);
+      if (!apkCols.includes('download_url')) {
+        sqliteDb.exec('ALTER TABLE apk_releases ADD COLUMN download_url TEXT');
+      }
     }
 
     const existingPlaylists = await listPlaylists();
@@ -214,6 +615,11 @@ export async function ensureDb() {
       name: 'Lobby TV #1',
       location: 'Main Entrance',
       playlist_id: p1,
+      registered: 1,
+      registered_at: now,
+      registered_by: 'system',
+      power_on: 1,
+      settings_revision: 1,
       version_code: 1,
       version_name: '1.0.0',
       is_device_owner: 1,
@@ -225,6 +631,7 @@ export async function ensureDb() {
       apk_check_at: 0,
     });
   })();
+
   try {
     return await initPromise;
   } catch (err) {
@@ -485,71 +892,432 @@ export async function deletePlaylist(id) {
 }
 
 // -------------------- DEVICES --------------------
+async function generateUniqueRegistrationCode() {
+  for (let attempt = 0; attempt < 32; attempt++) {
+    const bytes = crypto.randomBytes(6);
+    let code = '';
+    for (let i = 0; i < 6; i++) {
+      code += REGISTRATION_ALPHABET[bytes[i] % REGISTRATION_ALPHABET.length];
+    }
+    const existing = await getDeviceByRegistrationCode(code);
+    if (!existing) return code;
+  }
+  return crypto.randomUUID().replace(/-/g, '').slice(0, 8).toUpperCase();
+}
+
 export async function listDevices() {
   if (USE_FIREBASE) {
-    const snap = await firestore.collection('devices').orderBy('last_seen', 'desc').get();
-    return snap.docs.map((d) => d.data());
+    const snap = await firestore.collection('devices').get();
+    const list = snap.docs.map((d) => normalizeDevice(d.data()));
+    list.sort((a, b) => (b.last_seen - a.last_seen) || String(a.name || '').localeCompare(String(b.name || '')));
+    return list;
   }
-  return sqliteDb.prepare('SELECT * FROM devices ORDER BY last_seen DESC, name ASC').all();
+  const rows = sqliteDb.prepare('SELECT * FROM devices ORDER BY last_seen DESC, name ASC').all();
+  return rows.map((row) => normalizeDevice(row));
 }
 
 export async function getDevice(id) {
   if (USE_FIREBASE) {
     const doc = await firestore.collection('devices').doc(id).get();
-    return doc.exists ? doc.data() : null;
+    return doc.exists ? normalizeDevice(doc.data()) : null;
   }
-  return sqliteDb.prepare('SELECT * FROM devices WHERE id = ?').get(id) || null;
+  const row = sqliteDb.prepare('SELECT * FROM devices WHERE id = ?').get(id);
+  return row ? normalizeDevice(row) : null;
+}
+
+export async function getDeviceByRegistrationCode(code) {
+  const normalized = normalizeRegistrationCode(code);
+  if (!normalized) return null;
+
+  if (USE_FIREBASE) {
+    const snap = await firestore
+      .collection('devices')
+      .where('registration_code', '==', normalized)
+      .limit(1)
+      .get();
+    if (!snap.empty) {
+      return normalizeDevice(snap.docs[0].data());
+    }
+    const all = await listDevices();
+    return all.find((d) => normalizeRegistrationCode(d.registration_code) === normalized) || null;
+  }
+
+  const row = sqliteDb
+    .prepare(
+      "SELECT * FROM devices WHERE REPLACE(REPLACE(UPPER(COALESCE(registration_code, '')), '-', ''), ' ', '') = ? LIMIT 1"
+    )
+    .get(normalized);
+  return row ? normalizeDevice(row) : null;
 }
 
 export async function createDevice(data) {
+  const record = buildDeviceRecord(data);
   if (USE_FIREBASE) {
-    await firestore.collection('devices').doc(data.id).set(data);
-    return data;
+    await firestore.collection('devices').doc(record.id).set(stripUndefined(record));
+    return normalizeDevice(record);
   }
   sqliteDb
     .prepare(
-      `INSERT INTO devices (id, name, location, playlist_id, version_code, version_name, is_device_owner, ip_address, resolution, current_slide, last_seen, reload_at, apk_check_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO devices (
+        id, name, location, playlist_id,
+        registered, registration_code, registered_at, registered_by,
+        power_on, reload_at, apk_check_at, settings_revision,
+        network_settings, sound_display_settings, working_hours,
+        offline_alert_minutes, offline_alert_email, offline_alert_sent_at,
+        emergency_contact, drive_config,
+        version_code, version_name, is_device_owner, ip_address, resolution,
+        orientation, hardware_version, software_version,
+        ram_total_mb, ram_free_mb, storage_total_mb, storage_free_mb, uptime_sec,
+        current_slide, last_seen
+      ) VALUES (
+        ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?,
+        ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?
+      )`
     )
     .run(
-      data.id,
-      data.name,
-      data.location || '',
-      data.playlist_id || null,
-      data.version_code || 0,
-      data.version_name || 'unknown',
-      data.is_device_owner ? 1 : 0,
-      data.ip_address || '',
-      data.resolution || '',
-      data.current_slide || '',
-      data.last_seen || 0,
-      data.reload_at || 0,
-      data.apk_check_at || 0
+      record.id,
+      record.name,
+      record.location,
+      record.playlist_id,
+      record.registered,
+      record.registration_code,
+      record.registered_at,
+      record.registered_by,
+      record.power_on,
+      record.reload_at,
+      record.apk_check_at,
+      record.settings_revision,
+      JSON.stringify(record.network_settings),
+      JSON.stringify(record.sound_display_settings),
+      JSON.stringify(record.working_hours),
+      record.offline_alert_minutes,
+      record.offline_alert_email,
+      record.offline_alert_sent_at,
+      JSON.stringify(record.emergency_contact),
+      record.drive_config ? JSON.stringify(record.drive_config) : null,
+      record.version_code,
+      record.version_name,
+      record.is_device_owner,
+      record.ip_address,
+      record.resolution,
+      record.orientation,
+      record.hardware_version,
+      record.software_version,
+      record.ram_total_mb,
+      record.ram_free_mb,
+      record.storage_total_mb,
+      record.storage_free_mb,
+      record.uptime_sec,
+      record.current_slide,
+      record.last_seen
     );
-  return getDevice(data.id);
+  return getDevice(record.id);
 }
 
-export async function updateDevice(id, patch) {
+function mergeDriveConfig(existingDrive, patchDrive) {
+  if (patchDrive === null) return null;
+  if (patchDrive === undefined) return existingDrive ?? null;
+  const incoming = normalizeDriveConfig(patchDrive);
+  if (!incoming) return null;
+  const prev = isPlainObject(existingDrive) ? existingDrive : {};
+  const merged = { ...prev, ...incoming };
+  for (const key of SECRET_DRIVE_KEYS) {
+    if (incoming[key] === '***') {
+      if (prev[key]) {
+        merged[key] = prev[key];
+      } else {
+        delete merged[key];
+      }
+    }
+  }
+  return merged;
+}
+
+export async function updateDevice(id, patch = {}) {
   const existing = await getDevice(id);
   if (!existing) return null;
-  const updated = {
+
+  const next = normalizeDevice({
     ...existing,
-    name: patch.name ?? existing.name,
-    location: patch.location ?? existing.location,
-    playlist_id: patch.playlist_id !== undefined ? patch.playlist_id : existing.playlist_id,
-  };
+    name: patch.name !== undefined ? String(patch.name).trim() || existing.name : existing.name,
+    location: patch.location !== undefined ? String(patch.location).trim() : existing.location,
+    playlist_id: patch.playlist_id !== undefined ? (patch.playlist_id || null) : existing.playlist_id,
+    power_on: patch.power_on !== undefined ? (patch.power_on ? 1 : 0) : existing.power_on,
+    network_settings:
+      patch.network_settings !== undefined
+        ? normalizeNetworkSettings({ ...existing.network_settings, ...normalizeNetworkSettings(patch.network_settings) })
+        : existing.network_settings,
+    sound_display_settings:
+      patch.sound_display_settings !== undefined
+        ? normalizeSoundDisplaySettings({
+            ...existing.sound_display_settings,
+            ...safeParseJson(patch.sound_display_settings, {}),
+          })
+        : existing.sound_display_settings,
+    working_hours:
+      patch.working_hours !== undefined
+        ? normalizeWorkingHours({
+            ...existing.working_hours,
+            ...safeParseJson(patch.working_hours, {}),
+          })
+        : existing.working_hours,
+    offline_alert_minutes:
+      patch.offline_alert_minutes !== undefined
+        ? Math.max(0, Number(patch.offline_alert_minutes || 0))
+        : existing.offline_alert_minutes,
+    offline_alert_email:
+      patch.offline_alert_email !== undefined
+        ? String(patch.offline_alert_email || '').trim()
+        : existing.offline_alert_email,
+    offline_alert_sent_at:
+      patch.offline_alert_sent_at !== undefined ? patch.offline_alert_sent_at : existing.offline_alert_sent_at,
+    emergency_contact:
+      patch.emergency_contact !== undefined
+        ? normalizeEmergencyContact({
+            ...existing.emergency_contact,
+            ...safeParseJson(patch.emergency_contact, {}),
+          })
+        : existing.emergency_contact,
+    drive_config: mergeDriveConfig(existing.drive_config, patch.drive_config),
+    settings_revision: Number(existing.settings_revision || 1) + 1,
+  });
+
   if (USE_FIREBASE) {
-    await firestore.collection('devices').doc(id).update({
-      name: updated.name,
-      location: updated.location,
-      playlist_id: updated.playlist_id,
-    });
-    return updated;
+    await firestore.collection('devices').doc(id).update(
+      stripUndefined({
+        name: next.name,
+        location: next.location,
+        playlist_id: next.playlist_id,
+        power_on: next.power_on,
+        network_settings: next.network_settings,
+        sound_display_settings: next.sound_display_settings,
+        working_hours: next.working_hours,
+        offline_alert_minutes: next.offline_alert_minutes,
+        offline_alert_email: next.offline_alert_email,
+        offline_alert_sent_at: next.offline_alert_sent_at,
+        emergency_contact: next.emergency_contact,
+        drive_config: next.drive_config,
+        settings_revision: next.settings_revision,
+      })
+    );
+    return next;
   }
+
   sqliteDb
-    .prepare('UPDATE devices SET name = ?, location = ?, playlist_id = ? WHERE id = ?')
-    .run(updated.name, updated.location, updated.playlist_id, id);
+    .prepare(
+      `UPDATE devices SET
+        name = ?, location = ?, playlist_id = ?, power_on = ?,
+        network_settings = ?, sound_display_settings = ?, working_hours = ?,
+        offline_alert_minutes = ?, offline_alert_email = ?, offline_alert_sent_at = ?,
+        emergency_contact = ?, drive_config = ?, settings_revision = ?
+       WHERE id = ?`
+    )
+    .run(
+      next.name,
+      next.location,
+      next.playlist_id,
+      next.power_on,
+      JSON.stringify(next.network_settings),
+      JSON.stringify(next.sound_display_settings),
+      JSON.stringify(next.working_hours),
+      next.offline_alert_minutes,
+      next.offline_alert_email,
+      next.offline_alert_sent_at,
+      JSON.stringify(next.emergency_contact),
+      next.drive_config ? JSON.stringify(next.drive_config) : null,
+      next.settings_revision,
+      id
+    );
   return getDevice(id);
+}
+
+export async function registerDeviceByCode(code, opts = {}) {
+  const normalized = normalizeRegistrationCode(code);
+  if (!normalized) return { status: 'not_found' };
+
+  const device = await getDeviceByRegistrationCode(normalized);
+  if (!device) return { status: 'not_found' };
+  if (Number(device.registered) === 1) {
+    return { status: 'already_registered', device };
+  }
+
+  const requestedPlaylistId =
+    opts.playlist_id !== undefined && opts.playlist_id !== null
+      ? String(opts.playlist_id).trim()
+      : '';
+  let resolvedPlaylistId = device.playlist_id;
+  if (requestedPlaylistId) {
+    resolvedPlaylistId = requestedPlaylistId;
+  } else if (!resolvedPlaylistId) {
+    const defPlaylist = await getPlaylistWithItems('default-playlist');
+    if (defPlaylist) {
+      resolvedPlaylistId = defPlaylist.id;
+    } else {
+      const all = await listPlaylists();
+      resolvedPlaylistId = all[0]?.id || null;
+    }
+  }
+
+  return withDeviceLock(device.id, async () => {
+    const now = Date.now();
+
+    if (USE_FIREBASE) {
+      const ref = firestore.collection('devices').doc(device.id);
+      if (typeof firestore.runTransaction === 'function') {
+        return firestore.runTransaction(async (tx) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists) {
+            return { status: 'not_found' };
+          }
+          const current = normalizeDevice(snap.data());
+          if (Number(current.registered) === 1) {
+            return { status: 'already_registered', device: current };
+          }
+          const nextName =
+            opts.name !== undefined && String(opts.name).trim()
+              ? String(opts.name).trim()
+              : current.name && current.name !== 'Unpaired Screen'
+              ? current.name
+              : current.id;
+          const updated = normalizeDevice({
+            ...current,
+            registered: 1,
+            registration_code: current.registration_code || normalized,
+            registered_at: now,
+            registered_by: String(opts.registered_by || 'admin'),
+            name: nextName,
+            location: opts.location !== undefined ? String(opts.location).trim() : current.location,
+            playlist_id: resolvedPlaylistId || current.playlist_id || null,
+            drive_config:
+              opts.drive_config !== undefined
+                ? mergeDriveConfig(current.drive_config, opts.drive_config)
+                : current.drive_config,
+            settings_revision: Number(current.settings_revision || 1) + 1,
+          });
+          tx.update(
+            ref,
+            stripUndefined({
+              registered: 1,
+              registration_code: updated.registration_code,
+              registered_at: updated.registered_at,
+              registered_by: updated.registered_by,
+              name: updated.name,
+              location: updated.location,
+              playlist_id: updated.playlist_id,
+              drive_config: updated.drive_config,
+              settings_revision: updated.settings_revision,
+            })
+          );
+          return { status: 'registered', device: updated };
+        });
+      }
+
+      const current = await getDevice(device.id);
+      if (!current) return { status: 'not_found' };
+      if (Number(current.registered) === 1) {
+        return { status: 'already_registered', device: current };
+      }
+      const nextName =
+        opts.name !== undefined && String(opts.name).trim()
+          ? String(opts.name).trim()
+          : current.name && current.name !== 'Unpaired Screen'
+          ? current.name
+          : current.id;
+      const updated = normalizeDevice({
+        ...current,
+        registered: 1,
+        registration_code: current.registration_code || normalized,
+        registered_at: now,
+        registered_by: String(opts.registered_by || 'admin'),
+        name: nextName,
+        location: opts.location !== undefined ? String(opts.location).trim() : current.location,
+        playlist_id: resolvedPlaylistId || current.playlist_id || null,
+        drive_config:
+          opts.drive_config !== undefined
+            ? mergeDriveConfig(current.drive_config, opts.drive_config)
+            : current.drive_config,
+        settings_revision: Number(current.settings_revision || 1) + 1,
+      });
+      await ref.update(
+        stripUndefined({
+          registered: 1,
+          registration_code: updated.registration_code,
+          registered_at: updated.registered_at,
+          registered_by: updated.registered_by,
+          name: updated.name,
+          location: updated.location,
+          playlist_id: updated.playlist_id,
+          drive_config: updated.drive_config,
+          settings_revision: updated.settings_revision,
+        })
+      );
+      return { status: 'registered', device: updated };
+    }
+
+    const current = await getDevice(device.id);
+    if (!current) return { status: 'not_found' };
+    if (Number(current.registered) === 1) {
+      return { status: 'already_registered', device: current };
+    }
+
+    const nextName =
+      opts.name !== undefined && String(opts.name).trim()
+        ? String(opts.name).trim()
+        : current.name && current.name !== 'Unpaired Screen'
+        ? current.name
+        : current.id;
+
+    const updated = normalizeDevice({
+      ...current,
+      registered: 1,
+      registration_code: current.registration_code || normalized,
+      registered_at: now,
+      registered_by: String(opts.registered_by || 'admin'),
+      name: nextName,
+      location: opts.location !== undefined ? String(opts.location).trim() : current.location,
+      playlist_id: resolvedPlaylistId || current.playlist_id || null,
+      drive_config:
+        opts.drive_config !== undefined
+          ? mergeDriveConfig(current.drive_config, opts.drive_config)
+          : current.drive_config,
+      settings_revision: Number(current.settings_revision || 1) + 1,
+    });
+
+    const result = sqliteDb
+      .prepare(
+        `UPDATE devices SET
+          registered = 1, registration_code = ?, registered_at = ?, registered_by = ?,
+          name = ?, location = ?, playlist_id = ?, drive_config = ?, settings_revision = ?
+         WHERE id = ? AND registered = 0`
+      )
+      .run(
+        updated.registration_code,
+        updated.registered_at,
+        updated.registered_by,
+        updated.name,
+        updated.location,
+        updated.playlist_id,
+        updated.drive_config ? JSON.stringify(updated.drive_config) : null,
+        updated.settings_revision,
+        device.id
+      );
+
+    if (result.changes !== 1) {
+      const latest = await getDevice(device.id);
+      if (!latest) return { status: 'not_found' };
+      return { status: 'already_registered', device: latest };
+    }
+
+    return { status: 'registered', device: await getDevice(device.id) };
+  });
 }
 
 export async function deleteDevice(id) {
@@ -560,115 +1328,401 @@ export async function deleteDevice(id) {
   sqliteDb.prepare('DELETE FROM devices WHERE id = ?').run(id);
 }
 
-export async function upsertDeviceHeartbeat(deviceId, data) {
-  const now = Date.now();
+async function _ensureUnregisteredDeviceUnlocked(deviceId, initialOverrides = {}) {
   const existing = await getDevice(deviceId);
-  if (!existing) {
-    const allPlaylists = await listPlaylists();
-    const fallbackId = allPlaylists[0]?.id || null;
-    await createDevice({
-      id: deviceId,
-      name: deviceId,
-      location: 'Auto-Registered',
-      playlist_id: fallbackId,
-      version_code: data.versionCode,
-      version_name: data.versionName,
-      is_device_owner: data.isDeviceOwner ? 1 : 0,
-      ip_address: data.ip,
-      resolution: data.resolution,
-      current_slide: data.currentSlide,
-      last_seen: now,
-      reload_at: 0,
-      apk_check_at: 0,
-    });
-    return now;
+  if (existing) {
+    if (!Number(existing.registered) && !existing.registration_code) {
+      const registrationCode = await generateUniqueRegistrationCode();
+      if (USE_FIREBASE) {
+        const ref = firestore.collection('devices').doc(existing.id);
+        if (typeof firestore.runTransaction === 'function') {
+          return firestore.runTransaction(async (tx) => {
+            const snap = await tx.get(ref);
+            if (!snap.exists) return null;
+            const cur = normalizeDevice(snap.data());
+            if (!Number(cur.registered) && !cur.registration_code) {
+              tx.update(ref, { registration_code: registrationCode });
+              return normalizeDevice({ ...cur, registration_code: registrationCode });
+            }
+            return cur;
+          });
+        }
+        await ref.update({ registration_code: registrationCode });
+        return normalizeDevice({ ...existing, registration_code: registrationCode });
+      }
+      sqliteDb
+        .prepare(
+          "UPDATE devices SET registration_code = ? WHERE id = ? AND registered = 0 AND (registration_code IS NULL OR registration_code = '')"
+        )
+        .run(registrationCode, existing.id);
+      return getDevice(existing.id);
+    }
+    return existing;
   }
 
+  const registrationCode = await generateUniqueRegistrationCode();
+  const record = buildDeviceRecord({
+    id: deviceId,
+    name: 'Unpaired Screen',
+    location: '',
+    playlist_id: null,
+    registered: 0,
+    registration_code: registrationCode,
+    registered_at: null,
+    registered_by: null,
+    power_on: 1,
+    settings_revision: 1,
+    reload_at: 0,
+    apk_check_at: 0,
+    ...initialOverrides,
+  });
+
   if (USE_FIREBASE) {
-    await firestore.collection('devices').doc(deviceId).update({
-      version_code: data.versionCode,
-      version_name: data.versionName,
-      is_device_owner: data.isDeviceOwner ? 1 : 0,
-      ip_address: data.ip,
-      resolution: data.resolution,
-      current_slide: data.currentSlide,
-      last_seen: now,
-    });
-    return now;
+    const ref = firestore.collection('devices').doc(record.id);
+    const payload = stripUndefined(record);
+    if (typeof firestore.runTransaction === 'function') {
+      return firestore.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) {
+          tx.set(ref, payload);
+          return normalizeDevice(record);
+        }
+        const cur = normalizeDevice(snap.data());
+        if (!Number(cur.registered) && !cur.registration_code) {
+          tx.update(ref, { registration_code: record.registration_code });
+          return normalizeDevice({ ...cur, registration_code: record.registration_code });
+        }
+        return cur;
+      });
+    }
+    if (typeof ref.create === 'function') {
+      try {
+        await ref.create(payload);
+        return normalizeDevice(record);
+      } catch (err) {
+        const isAlreadyExists =
+          err?.code === 6 ||
+          err?.code === 'ALREADY_EXISTS' ||
+          String(err?.message || '').includes('ALREADY_EXISTS');
+        if (!isAlreadyExists) throw err;
+        const snap = await ref.get();
+        if (snap.exists) return normalizeDevice(snap.data());
+      }
+    }
+    const snap = await ref.get();
+    if (snap.exists) return normalizeDevice(snap.data());
+    await ref.set(payload);
+    return normalizeDevice(record);
   }
 
   sqliteDb
     .prepare(
-      `UPDATE devices SET version_code = ?, version_name = ?, is_device_owner = ?, ip_address = ?, resolution = ?, current_slide = ?, last_seen = ?
-       WHERE id = ?`
+      `INSERT INTO devices (
+        id, name, location, playlist_id,
+        registered, registration_code, registered_at, registered_by,
+        power_on, reload_at, apk_check_at, settings_revision,
+        network_settings, sound_display_settings, working_hours,
+        offline_alert_minutes, offline_alert_email, offline_alert_sent_at,
+        emergency_contact, drive_config,
+        version_code, version_name, is_device_owner, ip_address, resolution,
+        orientation, hardware_version, software_version,
+        ram_total_mb, ram_free_mb, storage_total_mb, storage_free_mb, uptime_sec,
+        current_slide, last_seen
+      ) VALUES (
+        ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?,
+        ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?
+      ) ON CONFLICT(id) DO NOTHING`
     )
     .run(
-      data.versionCode,
-      data.versionName,
-      data.isDeviceOwner ? 1 : 0,
-      data.ip,
-      data.resolution,
-      data.currentSlide,
-      now,
-      deviceId
+      record.id,
+      record.name,
+      record.location,
+      record.playlist_id,
+      record.registered,
+      record.registration_code,
+      record.registered_at,
+      record.registered_by,
+      record.power_on,
+      record.reload_at,
+      record.apk_check_at,
+      record.settings_revision,
+      JSON.stringify(record.network_settings),
+      JSON.stringify(record.sound_display_settings),
+      JSON.stringify(record.working_hours),
+      record.offline_alert_minutes,
+      record.offline_alert_email,
+      record.offline_alert_sent_at,
+      JSON.stringify(record.emergency_contact),
+      record.drive_config ? JSON.stringify(record.drive_config) : null,
+      record.version_code,
+      record.version_name,
+      record.is_device_owner,
+      record.ip_address,
+      record.resolution,
+      record.orientation,
+      record.hardware_version,
+      record.software_version,
+      record.ram_total_mb,
+      record.ram_free_mb,
+      record.storage_total_mb,
+      record.storage_free_mb,
+      record.uptime_sec,
+      record.current_slide,
+      record.last_seen
     );
-  return now;
+  return getDevice(record.id);
+}
+
+export async function ensureUnregisteredDevice(deviceId, initialOverrides = {}) {
+  return withDeviceLock(deviceId, () => _ensureUnregisteredDeviceUnlocked(deviceId, initialOverrides));
+}
+
+export async function upsertDeviceHeartbeat(deviceId, data = {}) {
+  return withDeviceLock(deviceId, async () => {
+    const now = Date.now();
+    const existing = await _ensureUnregisteredDeviceUnlocked(deviceId, { last_seen: now });
+
+    const pick = (camel, snake, fallback) => {
+      if (data[camel] !== undefined) return data[camel];
+      if (data[snake] !== undefined) return data[snake];
+      return fallback;
+    };
+
+    const pickFiniteNumber = (camel, snake, fallback) => {
+      const raw = data[camel] !== undefined ? data[camel] : data[snake];
+      if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') {
+        return Number(fallback ?? 0);
+      }
+      const num = Number(raw);
+      return Number.isFinite(num) ? num : Number(fallback ?? 0);
+    };
+
+    const pickString = (camel, snake, fallback) => {
+      const raw = data[camel] !== undefined ? data[camel] : data[snake];
+      if (raw === undefined || raw === null) return String(fallback ?? '');
+      return String(raw);
+    };
+
+    const nextFields = {
+      version_code: pickFiniteNumber('versionCode', 'version_code', existing.version_code),
+      version_name: pickString('versionName', 'version_name', existing.version_name),
+      is_device_owner:
+        data.isDeviceOwner !== undefined || data.is_device_owner !== undefined
+          ? pick('isDeviceOwner', 'is_device_owner', false)
+            ? 1
+            : 0
+          : existing.is_device_owner,
+      ip_address: String(data.ipAddress ?? data.ip ?? data.ip_address ?? existing.ip_address ?? ''),
+      resolution: pickString('resolution', 'resolution', existing.resolution),
+      orientation: pickString('orientation', 'orientation', existing.orientation),
+      hardware_version: pickString('hardwareVersion', 'hardware_version', existing.hardware_version),
+      software_version: pickString('softwareVersion', 'software_version', existing.software_version),
+      ram_total_mb: pickFiniteNumber('ramTotalMb', 'ram_total_mb', existing.ram_total_mb),
+      ram_free_mb: pickFiniteNumber('ramFreeMb', 'ram_free_mb', existing.ram_free_mb),
+      storage_total_mb: pickFiniteNumber('storageTotalMb', 'storage_total_mb', existing.storage_total_mb),
+      storage_free_mb: pickFiniteNumber('storageFreeMb', 'storage_free_mb', existing.storage_free_mb),
+      uptime_sec: pickFiniteNumber('uptimeSec', 'uptime_sec', existing.uptime_sec),
+      current_slide: pickString('currentSlide', 'current_slide', existing.current_slide),
+      last_seen: now,
+      offline_alert_sent_at: null,
+    };
+
+    if (USE_FIREBASE) {
+      await firestore.collection('devices').doc(deviceId).update(stripUndefined(nextFields));
+      const updated = normalizeDevice({ ...existing, ...nextFields });
+      return { serverTime: now, registered: Boolean(updated.registered), device: updated };
+    }
+
+    sqliteDb
+      .prepare(
+        `UPDATE devices SET
+          version_code = ?, version_name = ?, is_device_owner = ?, ip_address = ?, resolution = ?,
+          orientation = ?, hardware_version = ?, software_version = ?,
+          ram_total_mb = ?, ram_free_mb = ?, storage_total_mb = ?, storage_free_mb = ?, uptime_sec = ?,
+          current_slide = ?, last_seen = ?, offline_alert_sent_at = NULL
+         WHERE id = ?`
+      )
+      .run(
+        nextFields.version_code,
+        nextFields.version_name,
+        nextFields.is_device_owner,
+        nextFields.ip_address,
+        nextFields.resolution,
+        nextFields.orientation,
+        nextFields.hardware_version,
+        nextFields.software_version,
+        nextFields.ram_total_mb,
+        nextFields.ram_free_mb,
+        nextFields.storage_total_mb,
+        nextFields.storage_free_mb,
+        nextFields.uptime_sec,
+        nextFields.current_slide,
+        now,
+        deviceId
+      );
+    const updated = await getDevice(deviceId);
+    return { serverTime: now, registered: Boolean(updated.registered), device: updated };
+  });
 }
 
 export async function setDeviceCommandTimestamp(targetDeviceIdOrNull, field, ts) {
-  if (field !== 'reload_at' && field !== 'apk_check_at') return;
-  if (USE_FIREBASE) {
-    if (targetDeviceIdOrNull) {
-      await firestore.collection('devices').doc(targetDeviceIdOrNull).set({ [field]: ts }, { merge: true });
-    } else {
-      const snap = await firestore.collection('devices').get();
-      await Promise.all(snap.docs.map((d) => d.ref.update({ [field]: ts })));
-    }
-    return;
-  }
+  if (field !== 'reload_at' && field !== 'apk_check_at') return null;
+
   if (targetDeviceIdOrNull) {
-    sqliteDb.prepare(`UPDATE devices SET ${field} = ? WHERE id = ?`).run(ts, targetDeviceIdOrNull);
-  } else {
-    sqliteDb.prepare(`UPDATE devices SET ${field} = ?`).run(ts);
+    const existing = await getDevice(targetDeviceIdOrNull);
+    if (!existing) return null;
+    const nextRev = Number(existing.settings_revision || 1) + 1;
+    if (USE_FIREBASE) {
+      await firestore.collection('devices').doc(targetDeviceIdOrNull).update({
+        [field]: ts,
+        settings_revision: nextRev,
+      });
+      return normalizeDevice({ ...existing, [field]: ts, settings_revision: nextRev });
+    }
+    sqliteDb
+      .prepare(`UPDATE devices SET ${field} = ?, settings_revision = settings_revision + 1 WHERE id = ?`)
+      .run(ts, targetDeviceIdOrNull);
+    return getDevice(targetDeviceIdOrNull);
   }
+
+  if (USE_FIREBASE) {
+    const snap = await firestore.collection('devices').get();
+    await Promise.all(
+      snap.docs.map((d) => {
+        const curRev = Number(d.data()?.settings_revision || 1);
+        return d.ref.update({ [field]: ts, settings_revision: curRev + 1 });
+      })
+    );
+    return { ok: true };
+  }
+  sqliteDb.prepare(`UPDATE devices SET ${field} = ?, settings_revision = settings_revision + 1`).run(ts);
+  return { ok: true };
+}
+
+export async function applyDeviceCommand(targetDeviceIdOrNull, command, ts = Date.now()) {
+  const commandPatch = (() => {
+    if (command === 'reload') return { reload_at: ts };
+    if (command === 'apk-update') return { apk_check_at: ts };
+    if (command === 'power-off') return { power_on: 0 };
+    if (command === 'power-on') return { power_on: 1 };
+    return null;
+  })();
+  if (!commandPatch) return null;
+
+  if (targetDeviceIdOrNull) {
+    const existing = await getDevice(targetDeviceIdOrNull);
+    if (!existing) return null;
+    const nextRev = Number(existing.settings_revision || 1) + 1;
+    if (USE_FIREBASE) {
+      await firestore
+        .collection('devices')
+        .doc(targetDeviceIdOrNull)
+        .update({ ...commandPatch, settings_revision: nextRev });
+      return normalizeDevice({ ...existing, ...commandPatch, settings_revision: nextRev });
+    }
+    const [col] = Object.keys(commandPatch);
+    const val = commandPatch[col];
+    sqliteDb
+      .prepare(`UPDATE devices SET ${col} = ?, settings_revision = settings_revision + 1 WHERE id = ?`)
+      .run(val, targetDeviceIdOrNull);
+    return getDevice(targetDeviceIdOrNull);
+  }
+
+  if (USE_FIREBASE) {
+    const snap = await firestore.collection('devices').get();
+    await Promise.all(
+      snap.docs.map((d) => {
+        const curRev = Number(d.data()?.settings_revision || 1);
+        return d.ref.update({ ...commandPatch, settings_revision: curRev + 1 });
+      })
+    );
+    return { ok: true };
+  }
+  const [col] = Object.keys(commandPatch);
+  const val = commandPatch[col];
+  sqliteDb.prepare(`UPDATE devices SET ${col} = ?, settings_revision = settings_revision + 1`).run(val);
+  return { ok: true };
+}
+
+export async function setDeviceOfflineAlertSent(deviceId, tsOrNull) {
+  const value = tsOrNull === null || tsOrNull === undefined ? null : Number(tsOrNull);
+  if (USE_FIREBASE) {
+    const ref = firestore.collection('devices').doc(deviceId);
+    const doc = await ref.get();
+    if (!doc.exists) return null;
+    await ref.update({ offline_alert_sent_at: value });
+    return normalizeDevice({ ...doc.data(), offline_alert_sent_at: value });
+  }
+  sqliteDb.prepare('UPDATE devices SET offline_alert_sent_at = ? WHERE id = ?').run(value, deviceId);
+  return getDevice(deviceId);
 }
 
 export async function getPlayerConfigForDevice(deviceId) {
-  let device = await getDevice(deviceId);
-  if (!device) {
-    const all = await listPlaylists();
-    device = await createDevice({
-      id: deviceId,
-      name: deviceId,
-      location: 'Auto-Registered',
-      playlist_id: all[0]?.id || null,
-      last_seen: Date.now(),
-      reload_at: 0,
-      apk_check_at: 0,
-    });
+  const device = await ensureUnregisteredDevice(deviceId, { last_seen: Date.now() });
+
+  const isRegistered = Number(device.registered) === 1;
+  let playlist = null;
+
+  if (isRegistered) {
+    playlist = device.playlist_id ? await getPlaylistWithItems(device.playlist_id) : null;
+    if (!playlist) {
+      playlist = await getPlaylistWithItems('default-playlist');
+    }
+    if (!playlist) {
+      const all = await listPlaylists();
+      if (all[0]) playlist = all[0];
+    }
   }
 
-  let playlist = device.playlist_id ? await getPlaylistWithItems(device.playlist_id) : null;
-  if (!playlist) {
-    const all = await listPlaylists();
-    if (all[0]) playlist = all[0];
-  }
-
-  return { device, playlist, serverTime: Date.now() };
+  return {
+    registered: isRegistered,
+    registrationCode: device.registration_code || null,
+    device,
+    playlist,
+    emergencyContact: device.emergency_contact || { ...DEFAULT_EMERGENCY_CONTACT },
+    serverTime: Date.now(),
+  };
 }
 
 export async function getPlayerRevision(deviceId) {
   const device = await getDevice(deviceId);
-  let playlist = device?.playlist_id ? await getPlaylistWithItems(device.playlist_id) : null;
+  if (!device || !Number(device.registered)) {
+    return {
+      registered: false,
+      playlistId: null,
+      revision: '',
+      settingsRevision: Number(device?.settings_revision || 0),
+      powerOn: device ? Boolean(device.power_on) : true,
+      reloadAt: Number(device?.reload_at || 0),
+      apkCheckAt: Number(device?.apk_check_at || 0),
+    };
+  }
+
+  let playlist = device.playlist_id ? await getPlaylistWithItems(device.playlist_id) : null;
+  if (!playlist) {
+    playlist = await getPlaylistWithItems('default-playlist');
+  }
   if (!playlist) {
     const all = await listPlaylists();
     playlist = all[0] || null;
   }
+
   return {
+    registered: true,
     playlistId: playlist?.id || null,
     revision: playlist?.revision || '',
-    reloadAt: Number(device?.reload_at || 0),
-    apkCheckAt: Number(device?.apk_check_at || 0),
+    settingsRevision: Number(device.settings_revision || 1),
+    powerOn: Boolean(device.power_on),
+    reloadAt: Number(device.reload_at || 0),
+    apkCheckAt: Number(device.apk_check_at || 0),
   };
 }
 

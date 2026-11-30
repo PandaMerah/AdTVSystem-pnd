@@ -26,10 +26,16 @@ import {
   createDevice,
   updateDevice,
   deleteDevice,
+  registerDeviceByCode,
   upsertDeviceHeartbeat,
   setDeviceCommandTimestamp,
+  applyDeviceCommand,
+  setDeviceOfflineAlertSent,
   getPlayerConfigForDevice,
   getPlayerRevision,
+  sanitizeDeviceForApi,
+  sanitizeDeviceForPlayer,
+  normalizeRegistrationCode,
   listApkReleases,
   getLatestApkRelease,
   getApkRelease,
@@ -37,11 +43,18 @@ import {
   deleteApkRelease,
 } from './db.mjs';
 import { verifyCredentials, issueToken, requireAuth } from './auth.mjs';
+import { createMailerFromEnv } from './alerts/mailer.mjs';
+import {
+  evaluateOfflineAlerts,
+  startOfflineMonitor,
+  stopOfflineMonitor,
+} from './alerts/offlineMonitor.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.join(__dirname, '..', 'dist');
 const PORT = Number(process.env.PORT || 3001);
 const USE_BLOB = Boolean(process.env.BLOB_READ_WRITE_TOKEN);
+const ONLINE_THRESHOLD_MS = 65_000;
 
 export const app = express();
 app.use(cors());
@@ -49,6 +62,16 @@ app.use(express.json({ limit: '10mb' }));
 
 if (!USE_BLOB) {
   app.use('/uploads', express.static(UPLOADS_DIR, { maxAge: '7d' }));
+}
+
+let alertMailer = createMailerFromEnv();
+
+export function setAlertMailer(mailer) {
+  alertMailer = mailer || createMailerFromEnv();
+}
+
+export function getAlertMailer() {
+  return alertMailer;
 }
 
 app.get('/api/health', async (_req, res) => {
@@ -73,29 +96,81 @@ app.use('/api', async (_req, _res, next) => {
   }
 });
 
-// SSE clients map: deviceId -> Set<res> (for persistent Node/Docker/Nginx deployments)
+// SSE clients map: deviceId -> Set<res>
 const sseClients = new Map();
+
+function removeSseClient(deviceId, res) {
+  const set = sseClients.get(deviceId);
+  if (!set) return;
+  set.delete(res);
+  if (set.size === 0) {
+    sseClients.delete(deviceId);
+  }
+}
+
+function safeSseWrite(deviceId, res, chunk) {
+  if (!res || res.writableEnded || res.destroyed) {
+    removeSseClient(deviceId, res);
+    return false;
+  }
+  try {
+    res.write(chunk);
+    return true;
+  } catch {
+    removeSseClient(deviceId, res);
+    return false;
+  }
+}
 
 function broadcastSSE(event, data, targetDeviceId = null) {
   const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   if (targetDeviceId) {
     const clients = sseClients.get(targetDeviceId);
     if (clients) {
-      for (const res of clients) res.write(payload);
+      for (const res of [...clients]) {
+        safeSseWrite(targetDeviceId, res, payload);
+      }
     }
     return;
   }
-  for (const clients of sseClients.values()) {
-    for (const res of clients) res.write(payload);
+  for (const [deviceId, clients] of [...sseClients.entries()]) {
+    for (const res of [...clients]) {
+      safeSseWrite(deviceId, res, payload);
+    }
   }
 }
 
-if (!process.env.VERCEL) {
-  setInterval(() => {
-    for (const clients of sseClients.values()) {
-      for (const res of clients) res.write(': ping\n\n');
+function computeDeviceStats(devices, now = Date.now()) {
+  let online = 0;
+  let registered = 0;
+  for (const d of devices) {
+    const lastSeen = Number(d.last_seen || 0);
+    if (lastSeen > 0 && now - lastSeen < ONLINE_THRESHOLD_MS) {
+      online += 1;
     }
-  }, 25000);
+    if (Number(d.registered) === 1) {
+      registered += 1;
+    }
+  }
+  const total = devices.length;
+  return {
+    total,
+    online,
+    offline: total - online,
+    registered,
+    unregistered: total - registered,
+  };
+}
+
+function enrichDeviceForAdmin(device, now = Date.now()) {
+  const sanitized = sanitizeDeviceForApi(device);
+  const lastSeen = Number(sanitized.last_seen || 0);
+  return {
+    ...sanitized,
+    last_seen: lastSeen,
+    online: lastSeen > 0 && now - lastSeen < ONLINE_THRESHOLD_MS,
+    sseConnected: Boolean(sseClients.get(sanitized.id)?.size),
+  };
 }
 
 const uploadStorage = USE_BLOB
@@ -147,21 +222,37 @@ app.get('/api/events', (req, res) => {
     sseClients.set(deviceId, new Set());
   }
   sseClients.get(deviceId).add(res);
-  res.write(`event: connected\ndata: ${JSON.stringify({ deviceId, ts: Date.now() })}\n\n`);
 
-  req.on('close', () => {
-    const set = sseClients.get(deviceId);
-    if (set) {
-      set.delete(res);
-      if (set.size === 0) sseClients.delete(deviceId);
-    }
-  });
+  const cleanup = () => removeSseClient(deviceId, res);
+  req.on('close', cleanup);
+  res.on('close', cleanup);
+  res.on('error', cleanup);
+
+  safeSseWrite(deviceId, res, `event: connected\ndata: ${JSON.stringify({ deviceId, ts: Date.now() })}\n\n`);
 });
 
 // -------------------- PUBLIC PLAYER APIs --------------------
+function formatPlayerConfigResponse(config) {
+  return {
+    registered: Boolean(config.registered),
+    registrationCode: config.registrationCode || null,
+    device: sanitizeDeviceForPlayer(config.device),
+    playlist: config.registered ? config.playlist : null,
+    emergencyContact: config.emergencyContact,
+    serverTime: config.serverTime,
+  };
+}
+
+app.post('/api/player/register-session', async (req, res) => {
+  const rawId = typeof req.body?.deviceId === 'string' ? req.body.deviceId.trim() : '';
+  const deviceId = rawId || `tv-${crypto.randomUUID().slice(0, 8)}`;
+  const config = await getPlayerConfigForDevice(deviceId);
+  res.json(formatPlayerConfigResponse(config));
+});
+
 app.get('/api/player/:deviceId', async (req, res) => {
   const config = await getPlayerConfigForDevice(req.params.deviceId);
-  res.json(config);
+  res.json(formatPlayerConfigResponse(config));
 });
 
 app.get('/api/player/:deviceId/revision', async (req, res) => {
@@ -171,25 +262,35 @@ app.get('/api/player/:deviceId/revision', async (req, res) => {
 
 app.post('/api/devices/:deviceId/heartbeat', async (req, res) => {
   const { deviceId } = req.params;
-  const {
-    versionCode = 0,
-    versionName = 'web',
-    isDeviceOwner = false,
-    resolution = '',
-    currentSlide = '',
-  } = req.body || {};
-  const ip = req.headers['x-forwarded-for']?.toString().split(',')[0].trim() || req.socket?.remoteAddress || '';
+  const body = req.body || {};
+  const ip =
+    (typeof body.ipAddress === 'string' && body.ipAddress.trim()) ||
+    req.headers['x-forwarded-for']?.toString().split(',')[0].trim() ||
+    req.socket?.remoteAddress ||
+    '';
 
-  const now = await upsertDeviceHeartbeat(deviceId, {
-    versionCode,
-    versionName,
-    isDeviceOwner,
-    ip,
-    resolution,
-    currentSlide,
+  const result = await upsertDeviceHeartbeat(deviceId, {
+    versionCode: body.versionCode,
+    versionName: body.versionName,
+    isDeviceOwner: body.isDeviceOwner,
+    ipAddress: ip,
+    resolution: body.resolution,
+    currentSlide: body.currentSlide,
+    ramTotalMb: body.ramTotalMb,
+    ramFreeMb: body.ramFreeMb,
+    storageTotalMb: body.storageTotalMb,
+    storageFreeMb: body.storageFreeMb,
+    uptimeSec: body.uptimeSec,
+    softwareVersion: body.softwareVersion,
+    orientation: body.orientation,
+    hardwareVersion: body.hardwareVersion,
   });
 
-  res.json({ ok: true, serverTime: now });
+  res.json({
+    ok: true,
+    serverTime: result.serverTime,
+    registered: Boolean(result.registered),
+  });
 });
 
 // -------------------- PUBLIC APK OTA APIs --------------------
@@ -362,27 +463,112 @@ app.delete('/api/admin/playlists/:id', requireAuth, async (req, res) => {
   res.json({ ok: true });
 });
 
-// -------------------- ADMIN: DEVICES --------------------
-app.get('/api/admin/devices', requireAuth, async (_req, res) => {
+// -------------------- ADMIN: DASHBOARD, DEVICES & ALERTS --------------------
+app.get('/api/admin/dashboard', requireAuth, async (_req, res) => {
+  const [devices, playlists, media, apks] = await Promise.all([
+    listDevices(),
+    listPlaylists(),
+    listMedia(),
+    listApkReleases(),
+  ]);
+  const now = Date.now();
+  const stats = computeDeviceStats(devices, now);
+  const enriched = devices.map((d) => enrichDeviceForAdmin(d, now));
+  res.json({
+    stats,
+    devices: enriched,
+    counts: {
+      playlists: playlists.length,
+      media: media.length,
+      apks: apks.length,
+    },
+  });
+});
+
+app.get('/api/admin/devices', requireAuth, async (req, res) => {
   const rows = await listDevices();
   const now = Date.now();
-  const enriched = rows.map((d) => ({
-    ...d,
-    last_seen: Number(d.last_seen || 0),
-    online: Number(d.last_seen || 0) > 0 && now - Number(d.last_seen) < 65000,
-    sseConnected: Boolean(sseClients.get(d.id)?.size),
-  }));
+  const enriched = rows.map((d) => enrichDeviceForAdmin(d, now));
+  if (req.query.includeStats === '1' || req.query.includeStats === 'true') {
+    return res.json({
+      devices: enriched,
+      stats: computeDeviceStats(rows, now),
+    });
+  }
   res.json(enriched);
 });
 
+app.post('/api/admin/devices/register', requireAuth, async (req, res) => {
+  const { registrationCode, name, location, playlist_id, drive_config } = req.body || {};
+  const normalizedCode = normalizeRegistrationCode(registrationCode);
+  if (!normalizedCode) {
+    return res.status(400).json({ error: 'Registration code is required' });
+  }
+
+  if (playlist_id !== undefined && playlist_id !== null && playlist_id !== '') {
+    const targetPlaylist = await getPlaylistWithItems(playlist_id);
+    if (!targetPlaylist) {
+      return res.status(400).json({ error: 'Playlist not found' });
+    }
+  }
+
+  const result = await registerDeviceByCode(normalizedCode, {
+    name,
+    location,
+    playlist_id,
+    drive_config,
+    registered_by: req.user?.sub || 'admin',
+  });
+
+  if (result.status === 'not_found') {
+    return res.status(404).json({ error: 'Invalid registration code' });
+  }
+  if (result.status === 'already_registered') {
+    return res.status(409).json({ error: 'Screen already registered' });
+  }
+
+  const now = Date.now();
+  const enriched = enrichDeviceForAdmin(result.device, now);
+  broadcastSSE('registered', { deviceId: enriched.id, registered: true, ts: now }, enriched.id);
+  broadcastSSE(
+    'config-updated',
+    { deviceId: enriched.id, settingsRevision: enriched.settings_revision, ts: now },
+    enriched.id
+  );
+  res.json({ device: enriched });
+});
+
 app.post('/api/admin/devices', requireAuth, async (req, res) => {
-  const { id, name, location = '', playlist_id = null } = req.body || {};
-  const deviceId = (id || `tv-${crypto.randomUUID().slice(0, 6)}`).trim();
+  const body = req.body || {};
+  const deviceId = (body.id || `tv-${crypto.randomUUID().slice(0, 6)}`).trim();
+  const playlistId = body.playlist_id || null;
+
+  if (playlistId) {
+    const existingPlaylist = await getPlaylistWithItems(playlistId);
+    if (!existingPlaylist) {
+      return res.status(400).json({ error: 'Playlist not found' });
+    }
+  }
+
+  const now = Date.now();
   const created = await createDevice({
     id: deviceId,
-    name: (name || deviceId).trim(),
-    location: location.trim(),
-    playlist_id,
+    name: String(body.name || deviceId).trim(),
+    location: String(body.location || '').trim(),
+    playlist_id: playlistId,
+    registered: 1,
+    registration_code: null,
+    registered_at: now,
+    registered_by: req.user?.sub || 'admin',
+    power_on: body.power_on === 0 || body.power_on === false ? 0 : 1,
+    settings_revision: 1,
+    network_settings: body.network_settings || {},
+    sound_display_settings: body.sound_display_settings,
+    working_hours: body.working_hours,
+    offline_alert_minutes: Number(body.offline_alert_minutes || 0),
+    offline_alert_email: String(body.offline_alert_email || '').trim(),
+    emergency_contact: body.emergency_contact,
+    drive_config: body.drive_config ?? null,
     version_code: 0,
     version_name: 'unknown',
     is_device_owner: 0,
@@ -393,14 +579,28 @@ app.post('/api/admin/devices', requireAuth, async (req, res) => {
     reload_at: 0,
     apk_check_at: 0,
   });
-  res.status(201).json(created);
+  res.status(201).json(enrichDeviceForAdmin(created, now));
 });
 
 app.put('/api/admin/devices/:id', requireAuth, async (req, res) => {
-  const updated = await updateDevice(req.params.id, req.body || {});
+  const body = req.body || {};
+  if (body.playlist_id !== undefined && body.playlist_id !== null && body.playlist_id !== '') {
+    const existingPlaylist = await getPlaylistWithItems(body.playlist_id);
+    if (!existingPlaylist) {
+      return res.status(400).json({ error: 'Playlist not found' });
+    }
+  }
+
+  const updated = await updateDevice(req.params.id, body);
   if (!updated) return res.status(404).json({ error: 'Device not found' });
-  broadcastSSE('config-updated', { deviceId: req.params.id, ts: Date.now() }, req.params.id);
-  res.json(updated);
+
+  const now = Date.now();
+  broadcastSSE(
+    'config-updated',
+    { deviceId: req.params.id, settingsRevision: updated.settings_revision, ts: now },
+    req.params.id
+  );
+  res.json(enrichDeviceForAdmin(updated, now));
 });
 
 app.delete('/api/admin/devices/:id', requireAuth, async (req, res) => {
@@ -410,19 +610,41 @@ app.delete('/api/admin/devices/:id', requireAuth, async (req, res) => {
 
 app.post('/api/admin/devices/:id/command', requireAuth, async (req, res) => {
   const { command = 'reload' } = req.body || {};
-  const target = req.params.id === 'all' ? null : req.params.id;
-  const now = Date.now();
-
-  if (command === 'reload') {
-    await setDeviceCommandTimestamp(target, 'reload_at', now);
-    broadcastSSE('reload', { ts: now }, target);
-  } else if (command === 'apk-update') {
-    await setDeviceCommandTimestamp(target, 'apk_check_at', now);
-    broadcastSSE('apk-update', { ts: now }, target);
-  } else {
+  if (!['reload', 'apk-update', 'power-off', 'power-on'].includes(command)) {
     return res.status(400).json({ error: 'Unknown command' });
   }
-  res.json({ ok: true, command, target: req.params.id });
+
+  const target = req.params.id === 'all' ? null : req.params.id;
+  const now = Date.now();
+  const applied = await applyDeviceCommand(target, command, now);
+  if (target !== null && !applied) {
+    return res.status(404).json({ error: 'Device not found' });
+  }
+
+  if (command === 'reload') {
+    broadcastSSE('reload', { ts: now }, target);
+  } else if (command === 'apk-update') {
+    broadcastSSE('apk-update', { ts: now }, target);
+  } else if (command === 'power-off') {
+    broadcastSSE('power-off', { powerOn: false, ts: now }, target);
+    broadcastSSE('config-updated', { deviceId: target, powerOn: false, ts: now }, target);
+  } else if (command === 'power-on') {
+    broadcastSSE('power-on', { powerOn: true, ts: now }, target);
+    broadcastSSE('config-updated', { deviceId: target, powerOn: true, ts: now }, target);
+  }
+
+  res.json({ ok: true, command, target: req.params.id, ts: now });
+});
+
+app.post('/api/admin/alerts/check', requireAuth, async (req, res) => {
+  const rawNow = req.body?.now;
+  const now = rawNow !== undefined && Number.isFinite(Number(rawNow)) ? Number(rawNow) : Date.now();
+  const result = await evaluateOfflineAlerts({
+    db: { listDevices, setDeviceOfflineAlertSent },
+    mailer: alertMailer,
+    now,
+  });
+  res.json({ ok: true, checkedAt: now, ...result });
 });
 
 // -------------------- ADMIN: APK RELEASES --------------------
@@ -550,10 +772,81 @@ if (!process.env.VERCEL && fs.existsSync(DIST_DIR)) {
   });
 }
 
-if (!process.env.VERCEL) {
-  app.listen(PORT, () => {
-    console.log(`AdTV WebPanel server running on http://localhost:${PORT} (DB: ${USE_FIREBASE ? 'Firebase Firestore' : 'SQLite'})`);
-  });
+let httpServer = null;
+let ssePingTimer = null;
+
+export function startServer({ port = PORT, host, enableMonitor = true, monitorIntervalMs = 60_000 } = {}) {
+  if (!ssePingTimer) {
+    ssePingTimer = setInterval(() => {
+      for (const [deviceId, clients] of [...sseClients.entries()]) {
+        for (const res of [...clients]) {
+          safeSseWrite(deviceId, res, ': ping\n\n');
+        }
+      }
+    }, 25_000);
+    ssePingTimer.unref?.();
+  }
+
+  if (enableMonitor) {
+    startOfflineMonitor({
+      db: { listDevices, setDeviceOfflineAlertSent },
+      getMailer: () => alertMailer,
+      intervalMs: monitorIntervalMs,
+    });
+  }
+
+  if (!httpServer) {
+    const onListen = () => {
+      const addr = httpServer.address();
+      const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+      console.log(
+        `AdTV WebPanel server running on http://localhost:${actualPort} (DB: ${USE_FIREBASE ? 'Firebase Firestore' : 'SQLite'})`
+      );
+    };
+    httpServer = host ? app.listen(port, host, onListen) : app.listen(port, onListen);
+  }
+
+  return httpServer;
+}
+
+export async function stopServer() {
+  if (ssePingTimer) {
+    clearInterval(ssePingTimer);
+    ssePingTimer = null;
+  }
+  stopOfflineMonitor();
+  for (const [deviceId, clients] of [...sseClients.entries()]) {
+    for (const res of [...clients]) {
+      try {
+        res.end();
+      } catch {
+        // ignore close error
+      }
+      removeSseClient(deviceId, res);
+    }
+  }
+  if (httpServer) {
+    const srv = httpServer;
+    httpServer = null;
+    await new Promise((resolve) => srv.close(() => resolve()));
+  }
+}
+
+function isEntrypoint() {
+  if (!process.argv[1]) return false;
+  try {
+    const entry = fs.realpathSync(path.resolve(process.argv[1]));
+    const self = fs.realpathSync(fileURLToPath(import.meta.url));
+    return process.platform === 'win32'
+      ? entry.toLowerCase() === self.toLowerCase()
+      : entry === self;
+  } catch {
+    return false;
+  }
+}
+
+if (!process.env.VERCEL && isEntrypoint() && process.env.ADTV_NO_LISTEN !== '1') {
+  startServer();
 }
 
 export default app;

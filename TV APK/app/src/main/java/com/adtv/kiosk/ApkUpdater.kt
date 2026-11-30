@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Build
 import android.util.Log
+import com.adtv.kiosk.logic.UrlNormalizer
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
@@ -44,7 +45,7 @@ object ApkUpdater {
 
     private fun checkAndInstall(context: Context) {
         val serverUrl = KioskPrefs.getServerUrl(context)
-        val latestUrl = "$serverUrl/api/apk/latest"
+        val latestUrl = UrlNormalizer.buildApiUrl(serverUrl, "/api/apk/latest")
         val conn = (URL(latestUrl).openConnection() as HttpURLConnection).apply {
             connectTimeout = 10_000
             readTimeout = 15_000
@@ -64,7 +65,12 @@ object ApkUpdater {
         val remoteCode = json.getInt("versionCode")
         val remoteName = json.optString("versionName", "")
         val expectedSha256 = json.optString("sha256", "").lowercase()
-        val downloadUrl = json.getString("downloadUrl")
+        val rawDownloadUrl = json.getString("downloadUrl")
+        val downloadUrl = UrlNormalizer.resolveUrl(serverUrl, rawDownloadUrl)
+            ?: run {
+                Log.e(TAG, "Invalid APK downloadUrl: $rawDownloadUrl")
+                return
+            }
 
         if (remoteCode <= BuildConfig.VERSION_CODE) {
             Log.d(TAG, "Already up to date (local=${BuildConfig.VERSION_CODE}, remote=$remoteCode)")

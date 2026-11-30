@@ -2,4 +2,11 @@
 <resources>
     <string name="app_name">AdTV Kiosk</string>
     <string name="device_admin_desc">Enables Kiosk Lock-Task mode and silent zero-touch APK updates.</string>
+    <string name="status_working_ready">Application Working &amp; Ready</string>
+    <string name="unpaired_subtitle">Waiting for Admin Registration</string>
+    <string name="unpaired_instructions">Enter this registration code in the AdTV Web Admin Panel to pair and activate this screen.</string>
+    <string name="offline_title">Connection Temporarily Unavailable</string>
+    <string name="offline_reconnecting">Reconnecting to admin panel automatically…</string>
+    <string name="emergency_contact_header">Emergency Contact</string>
+    <string name="settings_hint">Press MENU / INFO or tap top-left 5 times for Kiosk Settings</string>
 </resources>
