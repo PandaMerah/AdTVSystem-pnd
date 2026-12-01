@@ -202,8 +202,8 @@ object DeviceSettingsParser {
     private fun parseNetwork(obj: JSONObject?): NetworkSettings {
         if (obj == null) return NetworkSettings()
         val mode = optSafeString(obj, "mode").ifEmpty { "auto" }
-        val ssid = optSafeString(obj, "ssid")
-        val proxy = optSafeString(obj, "proxy")
+        val ssid = optSafeString(obj, "ssid").ifEmpty { optSafeString(obj, "wifiSsid") }
+        val proxy = optSafeString(obj, "proxy").ifEmpty { optSafeString(obj, "proxyUrl") }
         val dns = optSafeString(obj, "dns")
         return NetworkSettings(
             mode = mode,

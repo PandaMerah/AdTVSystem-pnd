@@ -43,6 +43,7 @@ import {
   setStandardDriveConfig,
   normalizeRegistrationCode,
   parseStrictFiniteNumber,
+  parsePowerOnValue,
   listApkReleases,
   getLatestApkRelease,
   getApkRelease,
@@ -150,6 +151,13 @@ function validatePlaylistFields(body, { requireNameDefault = false } = {}) {
     }
   }
 
+  if (body.show_clock !== undefined && parsePowerOnValue(body.show_clock) === null) {
+    return 'show_clock must be a boolean or 0/1';
+  }
+  if (body.show_branding !== undefined && parsePowerOnValue(body.show_branding) === null) {
+    return 'show_branding must be a boolean or 0/1';
+  }
+
   return null;
 }
 
@@ -190,10 +198,39 @@ export const app = express();
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
+const SAFE_INLINE_UPLOAD_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.bmp',
+  '.avif',
+  '.mp4',
+  '.webm',
+  '.mov',
+  '.m4v',
+  '.ogv',
+  '.pdf',
+]);
+
 const staticUploadHandlers = new Map();
 function getStaticUploadsHandler(dir) {
   if (!staticUploadHandlers.has(dir)) {
-    staticUploadHandlers.set(dir, express.static(dir, { maxAge: '7d' }));
+    staticUploadHandlers.set(
+      dir,
+      express.static(dir, {
+        maxAge: '7d',
+        setHeaders(res, filePath) {
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          const ext = path.extname(filePath).toLowerCase();
+          if (!SAFE_INLINE_UPLOAD_EXTENSIONS.has(ext)) {
+            res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+            res.setHeader('Content-Disposition', 'attachment');
+          }
+        },
+      })
+    );
   }
   return staticUploadHandlers.get(dir);
 }
@@ -454,8 +491,20 @@ app.get('/api/apk/latest', async (req, res) => {
   if (!latest) {
     return res.status(404).json({ error: 'No APK release published yet' });
   }
-  const proto = req.headers['x-forwarded-proto'] || req.protocol;
-  const host = req.headers['x-forwarded-host'] || req.get('host');
+  const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const proto = rawProto === 'https' || rawProto === 'http' ? rawProto : (req.protocol === 'https' ? 'https' : 'http');
+
+  const rawHost = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost')
+    .split(',')[0]
+    .trim();
+  const fallbackHost = req.get('host') || 'localhost';
+  const host =
+    /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) || /^\[[0-9a-fA-F:]+\](:\d{1,5})?$/.test(rawHost)
+      ? rawHost
+      : fallbackHost;
   const baseUrl = `${proto}://${host}`;
 
   res.json({
@@ -596,6 +645,7 @@ app.post('/api/admin/media/upload', requireAuth, mediaUpload.single('file'), asy
 
     let url = driveResult.url;
     let storedFilename = null;
+    let shouldKeepLocalFile = false;
 
     if (driveResult.storageAccount === 'local') {
       if (USE_BLOB) {
@@ -608,7 +658,7 @@ app.post('/api/admin/media/upload', requireAuth, mediaUpload.single('file'), asy
       } else {
         storedFilename = req.file.filename;
         url = `/uploads/${req.file.filename}`;
-        keepLocalFile = true;
+        shouldKeepLocalFile = true;
       }
     }
 
@@ -628,6 +678,7 @@ app.post('/api/admin/media/upload', requireAuth, mediaUpload.single('file'), asy
       created_at: Date.now(),
     });
 
+    keepLocalFile = shouldKeepLocalFile;
     res.status(201).json(created);
   } catch (err) {
     if (err instanceof DriveUploadError || err instanceof ValidationError) {
@@ -789,6 +840,14 @@ app.post('/api/admin/playlists', requireAuth, async (req, res) => {
   if (parsedSpeed === null) {
     return res.status(400).json({ error: 'ticker_speed must be a finite number' });
   }
+  const parsedShowClock = parsePowerOnValue(show_clock);
+  if (parsedShowClock === null) {
+    return res.status(400).json({ error: 'show_clock must be a boolean or 0/1' });
+  }
+  const parsedShowBranding = parsePowerOnValue(show_branding);
+  if (parsedShowBranding === null) {
+    return res.status(400).json({ error: 'show_branding must be a boolean or 0/1' });
+  }
 
   const created = await createPlaylist({
     id: `pl-${crypto.randomUUID().slice(0, 8)}`,
@@ -798,8 +857,8 @@ app.post('/api/admin/playlists', requireAuth, async (req, res) => {
     ticker_speed: parsedSpeed,
     bg_color,
     accent_color,
-    show_clock: show_clock ? 1 : 0,
-    show_branding: show_branding ? 1 : 0,
+    show_clock: parsedShowClock,
+    show_branding: parsedShowBranding,
     branding_title,
     sidebar_title,
     sidebar_body,
@@ -822,6 +881,12 @@ app.put('/api/admin/playlists/:id', requireAuth, async (req, res) => {
   }
   if (body.ticker_speed !== undefined) {
     body.ticker_speed = parseStrictFiniteNumber(body.ticker_speed);
+  }
+  if (body.show_clock !== undefined) {
+    body.show_clock = parsePowerOnValue(body.show_clock);
+  }
+  if (body.show_branding !== undefined) {
+    body.show_branding = parsePowerOnValue(body.show_branding);
   }
 
   const updated = await updatePlaylist(req.params.id, body);
@@ -848,6 +913,9 @@ app.put('/api/admin/playlists/:id/items', requireAuth, async (req, res) => {
 });
 
 app.delete('/api/admin/playlists/:id', requireAuth, async (req, res) => {
+  if (req.params.id === 'default-playlist') {
+    return res.status(409).json({ error: 'Cannot delete default playlist' });
+  }
   await deletePlaylist(req.params.id);
   broadcastSSE('config-updated', { reason: 'playlist-deleted', ts: Date.now() });
   res.json({ ok: true });
@@ -982,6 +1050,10 @@ app.post('/api/admin/devices', requireAuth, async (req, res) => {
   if (body.drive_config !== undefined && body.drive_config !== null && !isPlainObject(body.drive_config)) {
     return res.status(400).json({ error: 'drive_config must be an object or null' });
   }
+  if (body.power_on !== undefined && parsePowerOnValue(body.power_on) === null) {
+    return res.status(400).json({ error: 'power_on must be a boolean or 0/1' });
+  }
+  const parsedPowerOn = body.power_on !== undefined ? parsePowerOnValue(body.power_on) : 1;
 
   const deviceId =
     body.id !== undefined ? body.id.trim() : `tv-${crypto.randomUUID().slice(0, 6)}`;
@@ -1021,7 +1093,7 @@ app.post('/api/admin/devices', requireAuth, async (req, res) => {
     registration_code: null,
     registered_at: now,
     registered_by: req.user?.sub || 'admin',
-    power_on: body.power_on === 0 || body.power_on === false ? 0 : 1,
+    power_on: parsedPowerOn,
     settings_revision: 1,
     network_settings: body.network_settings || {},
     sound_display_settings: body.sound_display_settings,
@@ -1069,6 +1141,9 @@ app.put('/api/admin/devices/:id', requireAuth, async (req, res) => {
   if (body.drive_config !== undefined && body.drive_config !== null && !isPlainObject(body.drive_config)) {
     return res.status(400).json({ error: 'drive_config must be an object or null' });
   }
+  if (body.power_on !== undefined && parsePowerOnValue(body.power_on) === null) {
+    return res.status(400).json({ error: 'power_on must be a boolean or 0/1' });
+  }
 
   const sdError = validateSoundDisplaySettingsInput(body.sound_display_settings);
   if (sdError) {
@@ -1102,8 +1177,11 @@ app.delete('/api/admin/devices/:id', requireAuth, async (req, res) => {
 });
 
 app.post('/api/admin/devices/:id/command', requireAuth, async (req, res) => {
-  const { command = 'reload' } = req.body || {};
-  if (!['reload', 'apk-update', 'power-off', 'power-on'].includes(command)) {
+  if (!isPlainObject(req.body)) {
+    return res.status(400).json({ error: 'Request body must be a JSON object' });
+  }
+  const { command = 'reload' } = req.body;
+  if (typeof command !== 'string' || !['reload', 'apk-update', 'power-off', 'power-on'].includes(command)) {
     return res.status(400).json({ error: 'Unknown command' });
   }
 
@@ -1147,14 +1225,14 @@ app.get('/api/admin/apk', requireAuth, async (_req, res) => {
 
 app.post('/api/admin/apk/upload', requireAuth, apkUpload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No APK file uploaded' });
-  const versionCode = Number(req.body?.versionCode);
-  const versionName = String(req.body?.versionName || '').trim();
-  const changelog = String(req.body?.changelog || '').trim();
+  const versionCode = parseStrictFiniteNumber(req.body?.versionCode);
+  const versionName = typeof req.body?.versionName === 'string' ? req.body.versionName.trim() : '';
+  const changelog = typeof req.body?.changelog === 'string' ? req.body.changelog.trim() : '';
   const mandatory = req.body?.mandatory === 'true' || req.body?.mandatory === true ? 1 : 0;
 
-  if (!Number.isInteger(versionCode) || versionCode < 1 || !versionName) {
+  if (versionCode === null || !Number.isInteger(versionCode) || versionCode < 1 || !versionName) {
     if (!USE_BLOB && req.file.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
-    return res.status(400).json({ error: 'Valid integer versionCode and versionName are required' });
+    return res.status(400).json({ error: 'Valid integer versionCode >= 1 and versionName are required' });
   }
 
   const fileBuf = USE_BLOB ? req.file.buffer : fs.readFileSync(req.file.path);
@@ -1200,15 +1278,27 @@ app.post('/api/admin/apk/upload', requireAuth, apkUpload.single('file'), async (
 });
 
 app.post('/api/admin/apk/url', requireAuth, async (req, res) => {
-  const versionCode = Number(req.body?.versionCode);
-  const versionName = String(req.body?.versionName || '').trim();
-  const downloadUrl = String(req.body?.downloadUrl || '').trim();
-  const sha256 = String(req.body?.sha256 || '').trim().toLowerCase();
-  const changelog = String(req.body?.changelog || '').trim();
-  const mandatory = req.body?.mandatory ? 1 : 0;
+  if (!isPlainObject(req.body)) {
+    return res.status(400).json({ error: 'Request body must be a JSON object' });
+  }
+  const versionCode = parseStrictFiniteNumber(req.body.versionCode);
+  const versionName = typeof req.body.versionName === 'string' ? req.body.versionName.trim() : '';
+  const downloadUrl = typeof req.body.downloadUrl === 'string' ? req.body.downloadUrl.trim() : '';
+  const sha256 = typeof req.body.sha256 === 'string' ? req.body.sha256.trim().toLowerCase() : '';
+  const changelog = typeof req.body.changelog === 'string' ? req.body.changelog.trim() : '';
+  const mandatory = req.body.mandatory === true || req.body.mandatory === 'true' || req.body.mandatory === 1 ? 1 : 0;
 
-  if (!Number.isInteger(versionCode) || versionCode < 1 || !versionName || !downloadUrl) {
-    return res.status(400).json({ error: 'versionCode, versionName, and downloadUrl are required' });
+  if (
+    versionCode === null ||
+    !Number.isInteger(versionCode) ||
+    versionCode < 1 ||
+    !versionName ||
+    !downloadUrl
+  ) {
+    return res.status(400).json({ error: 'Valid integer versionCode >= 1, versionName, and downloadUrl are required' });
+  }
+  if (!validateHttpUrl(downloadUrl)) {
+    return res.status(400).json({ error: 'Invalid or unsafe downloadUrl; only http and https URLs are allowed' });
   }
 
   const id = `apk-${crypto.randomUUID().slice(0, 8)}`;

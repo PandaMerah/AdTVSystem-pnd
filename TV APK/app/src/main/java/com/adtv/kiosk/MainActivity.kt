@@ -75,8 +75,11 @@ class MainActivity : AppCompatActivity() {
     private var webViewErrorServerUrl = ""
     private var apiSyncFailedSinceWebViewError = false
 
+    private fun isUiDestroyed(): Boolean = isDestroyed || isFinishing
+
     private val otaRunnable = object : Runnable {
         override fun run() {
+            if (isUiDestroyed()) return
             ApkUpdater.checkAndInstallAsync(this@MainActivity)
             handler.postDelayed(this, 15 * 60 * 1000L)
         }
@@ -84,6 +87,7 @@ class MainActivity : AppCompatActivity() {
 
     private val scheduleTickRunnable = object : Runnable {
         override fun run() {
+            if (isUiDestroyed()) return
             uiState = PairingStateMachine.onScheduleTick(uiState, System.currentTimeMillis())
             renderUiState()
             handler.postDelayed(this, 30_000L)
@@ -138,6 +142,7 @@ class MainActivity : AppCompatActivity() {
                             "Connection error"
                         }
                         handler.post {
+                            if (isUiDestroyed()) return@post
                             handleWebViewUnreachable(desc.ifBlank { "Page load failed" })
                         }
                     }
@@ -153,6 +158,7 @@ class MainActivity : AppCompatActivity() {
                         errorResponse.statusCode >= 500
                     ) {
                         handler.post {
+                            if (isUiDestroyed()) return@post
                             handleWebViewUnreachable("HTTP ${errorResponse.statusCode}")
                         }
                     }
@@ -186,6 +192,7 @@ class MainActivity : AppCompatActivity() {
             listener = object : DeviceSyncClient.Listener {
                 override fun onServerResolved(resolved: ResolvedServerUrl) {
                     handler.post {
+                        if (isUiDestroyed()) return@post
                         resolvedServerUrl = resolved
                         renderUiState()
                     }
@@ -193,6 +200,7 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onPlayerConfig(snapshot: PlayerSyncSnapshot, resolved: ResolvedServerUrl) {
                     handler.post {
+                        if (isUiDestroyed()) return@post
                         resolvedServerUrl = resolved
                         handlePlayerSnapshot(snapshot)
                     }
@@ -200,12 +208,14 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onRevisionUpdate(revision: RevisionSnapshot) {
                     handler.post {
+                        if (isUiDestroyed()) return@post
                         handleRevisionUpdate(revision)
                     }
                 }
 
                 override fun onServerUnreachable(immediate: Boolean, reason: String) {
                     handler.post {
+                        if (isUiDestroyed()) return@post
                         if (webViewErrorActive) {
                             apiSyncFailedSinceWebViewError = true
                         }
@@ -221,6 +231,7 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onReloadRequested() {
                     handler.post {
+                        if (isUiDestroyed()) return@post
                         webViewErrorActive = false
                         apiSyncFailedSinceWebViewError = false
                         if (uiState.mode == ScreenMode.PLAYING) {
@@ -234,6 +245,7 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onApkUpdateRequested() {
                     handler.post {
+                        if (isUiDestroyed()) return@post
                         ApkUpdater.checkAndInstallAsync(this@MainActivity)
                     }
                 }
@@ -585,6 +597,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun reloadPage() {
             handler.post {
+                if (isUiDestroyed()) return@post
                 webViewErrorActive = false
                 apiSyncFailedSinceWebViewError = false
                 webView.reload()
@@ -593,7 +606,10 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun openSettings() {
-            handler.post { showSettingsDialog() }
+            handler.post {
+                if (isUiDestroyed()) return@post
+                showSettingsDialog()
+            }
         }
 
         @JavascriptInterface
@@ -603,6 +619,7 @@ class MainActivity : AppCompatActivity() {
         fun saveEmergencyContact(json: String) {
             val saved = KioskPrefs.saveEmergencyContactJson(this@MainActivity, json) ?: return
             handler.post {
+                if (isUiDestroyed()) return@post
                 uiState = uiState.copy(emergencyContact = saved)
                 if (uiState.mode == ScreenMode.OFFLINE_EMERGENCY) {
                     renderUiState()
@@ -616,6 +633,7 @@ class MainActivity : AppCompatActivity() {
                 ?: DeviceSettingsParser.parse(json)
                 ?: return
             handler.post {
+                if (isUiDestroyed()) return@post
                 uiState = PairingStateMachine.onSettingsUpdated(
                     state = uiState,
                     settings = parsed,
@@ -633,6 +651,7 @@ class MainActivity : AppCompatActivity() {
             }
             syncClient.notifyRegistrationState(registered)
             handler.post {
+                if (isUiDestroyed()) return@post
                 if (!registered) {
                     webViewErrorActive = false
                     apiSyncFailedSinceWebViewError = false

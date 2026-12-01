@@ -89,13 +89,18 @@ describe('Tier 2 — Boundary, Corner & Negative Cases (F1–F13, 65 tests)', ()
       const dOut = boundaryList.find((d) => d.id === devId);
       assert.ok(dOut, 'Device must appear in /api/admin/devices?now=t0+65000');
 
-      const supportsNowQuery = target.mode === 'self-check' || !isDeviceOnline(dOut);
-      if (supportsNowQuery) {
-        assert.equal(isDeviceOnline(dIn), true, 'Device at t0+64999 (<65000ms) must be online');
-        assert.equal(isDeviceOnline(dOut), false, 'Device at t0+65000 (>=65000ms) must be offline');
-        const { stats: dashOut } = await getDashboardStats(client, `?now=${t0 + 65000}`);
-        assert.ok(dashOut && dashOut.offline >= 1, 'Dashboard ?now=t0+65000 must reflect offline boundary');
-      }
+      assert.equal(isDeviceOnline(dIn), true, 'Device at t0+64999 (<65000ms) must be online');
+      assert.equal(isDeviceOnline(dOut), false, 'Device at t0+65000 (>=65000ms) must be offline');
+
+      const wellPast = await client.json(`/api/admin/devices?now=${t0 + 200_000}`);
+      assert.equal(wellPast.status, 200);
+      const wellPastList = Array.isArray(wellPast.data) ? wellPast.data : wellPast.data?.devices || [];
+      const dPast = wellPastList.find((d) => d.id === devId);
+      assert.ok(dPast, 'Device must appear in /api/admin/devices?now=t0+200000');
+      assert.equal(isDeviceOnline(dPast), false, 'Device at t0+200000 must be offline');
+
+      const { stats: dashOut } = await getDashboardStats(client, `?now=${t0 + 65000}`);
+      assert.ok(dashOut && dashOut.offline >= 1, 'Dashboard ?now=t0+65000 must reflect offline boundary');
     });
 
     test('[T2-F1-03] Zero-heartbeat registered screen counts in offline and registered, never online', async () => {
@@ -447,7 +452,10 @@ describe('Tier 2 — Boundary, Corner & Negative Cases (F1–F13, 65 tests)', ()
         const loginRes = await subClient.login(sub.adminUsername, sub.adminPassword);
         assert.equal(loginRes.status, 200);
         const del = await subClient.json('/api/admin/playlists/default-playlist', { method: 'DELETE' });
-        assert.notEqual(del.status, 500);
+        assert.ok([400, 409].includes(del.status), `Expected 400 or 409 deleting default-playlist, got ${del.status}`);
+        const plsAfter = await subClient.json('/api/admin/playlists');
+        assert.equal(plsAfter.status, 200);
+        assert.ok(plsAfter.data.some((p) => p.id === 'default-playlist'), 'default-playlist must remain present');
         const devId = 'e2e-t2-f5-lastpl';
         await registerScreenViaPlayer(subClient, devId, { name: 'Last PL TV' });
         const player = await subClient.json(`/api/player/${devId}`, { withAuth: false });

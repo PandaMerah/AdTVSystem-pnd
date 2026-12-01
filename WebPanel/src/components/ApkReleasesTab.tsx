@@ -9,6 +9,29 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
+function isSafeHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function getSafeDownloadHref(release: ApkRelease): string | null {
+  const raw = (release.download_url || '').trim();
+  if (!raw) {
+    return `/api/apk/download/${encodeURIComponent(release.filename)}`;
+  }
+  if (raw.startsWith('/') && !raw.startsWith('//') && !raw.includes('\\')) {
+    return raw;
+  }
+  if (isSafeHttpUrl(raw)) {
+    return new URL(raw).toString();
+  }
+  return null;
+}
+
 export function ApkReleasesTab({ releases, onRefresh, onToast }: Props) {
   const [mode, setMode] = useState<'url' | 'file'>('file');
   const [file, setFile] = useState<File | null>(null);
@@ -23,16 +46,30 @@ export function ApkReleasesTab({ releases, onRefresh, onToast }: Props) {
 
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    setUploading(true);
     setError('');
+    const trimmedCode = versionCode.trim();
+    const parsedCode = Number(trimmedCode);
+    if (!trimmedCode || !Number.isInteger(parsedCode) || parsedCode < 1 || !versionName.trim()) {
+      setError('Version code must be an integer >= 1 and version name is required');
+      return;
+    }
+    if (mode === 'url' && !isSafeHttpUrl(downloadUrl)) {
+      setError('Download URL must be a valid http:// or https:// URL');
+      return;
+    }
+    if (mode === 'file' && !file) {
+      setError('Please select an APK file');
+      return;
+    }
+    setUploading(true);
     try {
       if (mode === 'url') {
         await apiFetch('/api/admin/apk/url', {
           method: 'POST',
           body: JSON.stringify({
-            versionCode: Number(versionCode),
-            versionName,
-            downloadUrl,
+            versionCode: parsedCode,
+            versionName: versionName.trim(),
+            downloadUrl: downloadUrl.trim(),
             sha256,
             changelog,
             mandatory,
@@ -44,15 +81,15 @@ export function ApkReleasesTab({ releases, onRefresh, onToast }: Props) {
         if (!file) return;
         const fd = new FormData();
         fd.append('file', file);
-        fd.append('versionCode', versionCode);
-        fd.append('versionName', versionName);
+        fd.append('versionCode', String(parsedCode));
+        fd.append('versionName', versionName.trim());
         fd.append('changelog', changelog);
         fd.append('mandatory', String(mandatory));
         await apiFetch('/api/admin/apk/upload', { method: 'POST', body: fd });
         setFile(null);
       }
       setChangelog('');
-      onToast(`Published APK v${versionName} (#${versionCode})`);
+      onToast(`Published APK v${versionName.trim()} (#${parsedCode})`);
       onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Upload failed');
@@ -144,7 +181,7 @@ export function ApkReleasesTab({ releases, onRefresh, onToast }: Props) {
             />
           </div>
           {mode === 'file' ? (
-            <div>
+            <div key="apk-file-field">
               <label className="mb-1 block text-xs font-semibold text-slate-500 dark:text-zinc-400">
                 Signed APK File (.apk)
               </label>
@@ -157,7 +194,7 @@ export function ApkReleasesTab({ releases, onRefresh, onToast }: Props) {
               />
             </div>
           ) : (
-            <div>
+            <div key="apk-sha256-field">
               <label className="mb-1 block text-xs font-semibold text-slate-500 dark:text-zinc-400">
                 SHA-256 (optional)
               </label>
@@ -239,14 +276,26 @@ export function ApkReleasesTab({ releases, onRefresh, onToast }: Props) {
               </div>
             </div>
             <div className="flex items-center gap-2">
-              <a
-                href={r.download_url || `/api/apk/download/${encodeURIComponent(r.filename)}`}
-                target="_blank"
-                rel="noreferrer"
-                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
-              >
-                Download
-              </a>
+              {(() => {
+                const safeHref = getSafeDownloadHref(r);
+                return safeHref ? (
+                  <a
+                    href={safeHref}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    Download
+                  </a>
+                ) : (
+                  <span
+                    data-testid={`apk-unsafe-url-${r.id}`}
+                    className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-600 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300"
+                  >
+                    Unsafe URL
+                  </span>
+                );
+              })()}
               <button
                 onClick={() => handleDelete(r.id)}
                 className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/10 dark:hover:text-rose-400"

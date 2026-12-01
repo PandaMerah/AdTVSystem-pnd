@@ -12,6 +12,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -52,14 +53,15 @@ object ApkUpdater {
             requestMethod = "GET"
         }
 
-        if (conn.responseCode != 200) {
-            Log.d(TAG, "No APK update available (HTTP ${conn.responseCode})")
+        val body = try {
+            if (conn.responseCode != 200) {
+                Log.d(TAG, "No APK update available (HTTP ${conn.responseCode})")
+                return
+            }
+            conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
             conn.disconnect()
-            return
         }
-
-        val body = conn.inputStream.bufferedReader().use { it.readText() }
-        conn.disconnect()
 
         val json = JSONObject(body)
         val remoteCode = json.getInt("versionCode")
@@ -99,21 +101,28 @@ object ApkUpdater {
             connectTimeout = 15_000
             readTimeout = 60_000
         }
-        val digest = MessageDigest.getInstance("SHA-256")
-        conn.inputStream.use { input ->
-            FileOutputStream(outFile).use { output ->
-                val buf = ByteArray(16 * 1024)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    digest.update(buf, 0, n)
-                    output.write(buf, 0, n)
-                }
-                output.flush()
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw IOException("Failed to download APK: HTTP $code")
             }
+            val digest = MessageDigest.getInstance("SHA-256")
+            conn.inputStream.use { input ->
+                FileOutputStream(outFile).use { output ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        digest.update(buf, 0, n)
+                        output.write(buf, 0, n)
+                    }
+                    output.flush()
+                }
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        } finally {
+            conn.disconnect()
         }
-        conn.disconnect()
-        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun installSilently(context: Context, apkFile: File) {
@@ -125,23 +134,38 @@ object ApkUpdater {
 
         val sessionId = installer.createSession(params)
         val session = installer.openSession(sessionId)
+        var committed = false
+        try {
+            FileInputStream(apkFile).use { input ->
+                session.openWrite("adtv_kiosk_ota", 0, apkFile.length()).use { output ->
+                    input.copyTo(output)
+                    session.fsync(output)
+                }
+            }
 
-        FileInputStream(apkFile).use { input ->
-            session.openWrite("adtv_kiosk_ota", 0, apkFile.length()).use { output ->
-                input.copyTo(output)
-                session.fsync(output)
+            val intent = Intent(context, InstallResultReceiver::class.java)
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pendingIntent = PendingIntent.getBroadcast(context, sessionId, intent, flags)
+            session.commit(pendingIntent.intentSender)
+            committed = true
+            Log.i(TAG, "Committed PackageInstaller session $sessionId")
+        } catch (e: Exception) {
+            if (!committed) {
+                try {
+                    session.abandon()
+                } catch (_: Exception) {
+                }
+            }
+            throw e
+        } finally {
+            try {
+                session.close()
+            } catch (_: Exception) {
             }
         }
-
-        val intent = Intent(context, InstallResultReceiver::class.java)
-        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-        } else {
-            PendingIntent.FLAG_UPDATE_CURRENT
-        }
-        val pendingIntent = PendingIntent.getBroadcast(context, sessionId, intent, flags)
-        session.commit(pendingIntent.intentSender)
-        session.close()
-        Log.i(TAG, "Committed PackageInstaller session $sessionId")
     }
 }

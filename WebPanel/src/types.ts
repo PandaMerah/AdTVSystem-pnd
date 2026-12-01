@@ -1,18 +1,22 @@
-export type MediaType = 'image' | 'video' | 'web';
-export type ExtendedMediaType = MediaType | 'document' | 'youtube' | 'tiktok' | 'instagram';
+export type MediaType = 'image' | 'video' | 'document' | 'web' | 'youtube' | 'tiktok' | 'instagram';
+export type ExtendedMediaType = MediaType;
 export type MediaStorageMode = 'auto' | 'screen' | 'standard';
 export type StorageAccountType = 'screen' | 'standard' | 'local' | 'social-json' | 'external-url';
 export type SocialPlatform = 'youtube' | 'tiktok' | 'instagram';
 export type LayoutType = 'fullscreen' | 'split' | 'lbar';
 export type TransitionType = 'fade' | 'slide' | 'zoom' | 'none';
+export type DeviceCommandType = 'reload' | 'apk-update' | 'power-off' | 'power-on';
 
 export interface NetworkSettings {
   mode?: 'dhcp' | 'static' | string;
   wifiSsid?: string;
+  ssid?: string;
   ipAddress?: string;
+  ip?: string;
   gateway?: string;
   dns?: string;
   proxyUrl?: string;
+  proxy?: string;
 }
 
 export interface SoundDisplaySettings {
@@ -70,12 +74,39 @@ export interface SocialLinkEntry {
   createdAt: number;
 }
 
+export interface SocialLinksResponse {
+  updatedAt: number | null;
+  links: SocialLinkEntry[];
+}
+
 export interface DashboardStats {
   total: number;
   online: number;
   offline: number;
   registered: number;
   unregistered: number;
+}
+
+export interface OfflineAlertSentEntry {
+  deviceId: string;
+  email: string;
+  offlineMinutes?: number;
+  thresholdMinutes?: number;
+}
+
+export interface OfflineAlertErrorEntry {
+  deviceId: string;
+  email: string;
+  error: string;
+}
+
+export interface OfflineAlertCheckResult {
+  ok: boolean;
+  checkedAt: number;
+  evaluated?: number;
+  sent: OfflineAlertSentEntry[];
+  skipped: string[];
+  errors: OfflineAlertErrorEntry[];
 }
 
 export interface PlayerRevision {
@@ -86,6 +117,34 @@ export interface PlayerRevision {
   powerOn: boolean;
   reloadAt: number;
   apkCheckAt: number;
+}
+
+export interface TelemetryPayload {
+  screenId?: string;
+  ramTotalMb?: number;
+  ramFreeMb?: number;
+  storageTotalMb?: number;
+  storageFreeMb?: number;
+  uptimeSec?: number;
+  softwareVersion?: string;
+  resolution?: string;
+  orientation?: string;
+  hardwareVersion?: string;
+  ipAddress?: string;
+}
+
+export interface AndroidKioskBridge {
+  getVersionCode: () => number;
+  getVersionName: () => string;
+  getDeviceId: () => string;
+  isDeviceOwner: () => boolean;
+  checkForUpdate: () => void;
+  reloadPage: () => void;
+  openSettings: () => void;
+  getTelemetryJson?: () => string;
+  saveEmergencyContact?: (json: string) => void;
+  applyDeviceSettings?: (json: string) => void;
+  onRegistrationStateChanged?: (registered: boolean, registrationCode: string) => void;
 }
 
 export interface MediaItem {
@@ -107,9 +166,7 @@ export interface MediaItem {
   created_at: number;
 }
 
-export interface ExtendedMediaItem extends Omit<MediaItem, 'type'> {
-  type: ExtendedMediaType;
-}
+export type ExtendedMediaItem = MediaItem;
 
 export interface PlaylistItem {
   id: string;

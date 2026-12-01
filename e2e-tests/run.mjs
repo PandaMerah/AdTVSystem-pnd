@@ -10,6 +10,7 @@ const TIER_FILES = {
   '2': [path.join(__dirname, 'tiers', 'tier2.test.mjs')],
   '3': [path.join(__dirname, 'tiers', 'tier3.test.mjs')],
   '4': [path.join(__dirname, 'tiers', 'tier4.test.mjs')],
+  '5': [path.join(__dirname, 'tiers', 'tier5.test.mjs')],
 };
 TIER_FILES.all = [
   ...TIER_FILES['1'],
@@ -42,7 +43,7 @@ function parseArgs(argv) {
   }
 
   if (!Object.prototype.hasOwnProperty.call(TIER_FILES, tier)) {
-    return { error: `Invalid --tier value "${tier}". Expected 1, 2, 3, 4, or all.` };
+    return { error: `Invalid --tier value "${tier}". Expected 1, 2, 3, 4, 5, or all.` };
   }
 
   return { tier, selfCheck };
@@ -50,12 +51,12 @@ function parseArgs(argv) {
 
 const parsed = parseArgs(process.argv.slice(2));
 if (parsed.help) {
-  console.log('Usage: node e2e-tests/run.mjs [--tier=1|2|3|4|all] [--self-check]');
+  console.log('Usage: node e2e-tests/run.mjs [--tier=1|2|3|4|5|all] [--self-check]');
   process.exit(0);
 }
 if (parsed.error) {
   console.error(`[adtv-e2e] Error: ${parsed.error}`);
-  console.error('Usage: node e2e-tests/run.mjs [--tier=1|2|3|4|all] [--self-check]');
+  console.error('Usage: node e2e-tests/run.mjs [--tier=1|2|3|4|5|all] [--self-check]');
   process.exit(2);
 }
 

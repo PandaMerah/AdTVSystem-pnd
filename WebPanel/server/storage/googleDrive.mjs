@@ -13,9 +13,20 @@ const IMAGE_EXT_MIME = {
   '.gif': 'image/gif',
   '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
+  '.svgz': 'image/svg+xml',
   '.bmp': 'image/bmp',
   '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
 };
+
+const SAFE_IMAGE_MIMES = new Set([
+  ...Object.values(IMAGE_EXT_MIME),
+  'image/jpg',
+  'image/x-png',
+  'image/pjpeg',
+  'image/x-ms-bmp',
+  'image/vnd.microsoft.icon',
+]);
 
 const VIDEO_EXT_MIME = {
   '.mp4': 'video/mp4',
@@ -25,26 +36,21 @@ const VIDEO_EXT_MIME = {
   '.mkv': 'video/x-matroska',
   '.avi': 'video/x-msvideo',
   '.ogv': 'video/ogg',
+  '.mpeg': 'video/mpeg',
+  '.mpg': 'video/mpeg',
+  '.3gp': 'video/3gpp',
 };
 
-const BLOCKED_EXTENSIONS = new Set([
-  '.exe',
-  '.msi',
-  '.bat',
-  '.cmd',
-  '.sh',
-  '.ps1',
-  '.dll',
-  '.com',
-  '.scr',
-  '.html',
-  '.htm',
-  '.js',
-  '.mjs',
-  '.cjs',
-  '.php',
-  '.py',
+const SAFE_VIDEO_MIMES = new Set([
+  ...Object.values(VIDEO_EXT_MIME),
+  'video/mp4v-es',
 ]);
+
+const DOCUMENT_EXT_MIME = {
+  '.pdf': 'application/pdf',
+};
+
+const SAFE_DOCUMENT_MIMES = new Set(['application/pdf', 'application/x-pdf']);
 
 export class DriveUploadError extends Error {
   constructor(message, status = 502, code = 'DRIVE_UPLOAD_ERROR') {
@@ -76,23 +82,34 @@ export function detectUploadedMediaType(mimeType = '', originalname = '') {
   const safeName = sanitizeFilename(originalname);
   const ext = path.extname(safeName).trim().toLowerCase();
 
-  if (BLOCKED_EXTENSIONS.has(ext)) {
-    throw new DriveUploadError(`Unsupported file extension: ${ext}`, 400, 'UNSUPPORTED_MEDIA_TYPE');
-  }
-
   if (mime.startsWith('image/')) {
+    if (!SAFE_IMAGE_MIMES.has(mime)) {
+      throw new DriveUploadError(`Unsupported image MIME type: ${mime}`, 400, 'UNSUPPORTED_MEDIA_TYPE');
+    }
+    if (ext !== '' && !IMAGE_EXT_MIME[ext]) {
+      throw new DriveUploadError(`Unsupported file extension for image upload: ${ext}`, 400, 'UNSUPPORTED_MEDIA_TYPE');
+    }
     return { type: 'image', mimeType: mime };
   }
   if (mime.startsWith('video/')) {
+    if (!SAFE_VIDEO_MIMES.has(mime)) {
+      throw new DriveUploadError(`Unsupported video MIME type: ${mime}`, 400, 'UNSUPPORTED_MEDIA_TYPE');
+    }
+    if (ext !== '' && !VIDEO_EXT_MIME[ext]) {
+      throw new DriveUploadError(`Unsupported file extension for video upload: ${ext}`, 400, 'UNSUPPORTED_MEDIA_TYPE');
+    }
     return { type: 'video', mimeType: mime };
   }
-  if (mime === 'application/pdf' || mime === 'application/x-pdf') {
+  if (SAFE_DOCUMENT_MIMES.has(mime)) {
+    if (ext !== '' && !DOCUMENT_EXT_MIME[ext]) {
+      throw new DriveUploadError(`Unsupported file extension for PDF upload: ${ext}`, 400, 'UNSUPPORTED_MEDIA_TYPE');
+    }
     return { type: 'document', mimeType: 'application/pdf' };
   }
 
   if (!mime || mime === 'application/octet-stream' || mime === 'binary/octet-stream') {
-    if (ext === '.pdf') {
-      return { type: 'document', mimeType: 'application/pdf' };
+    if (DOCUMENT_EXT_MIME[ext]) {
+      return { type: 'document', mimeType: DOCUMENT_EXT_MIME[ext] };
     }
     if (IMAGE_EXT_MIME[ext]) {
       return { type: 'image', mimeType: IMAGE_EXT_MIME[ext] };

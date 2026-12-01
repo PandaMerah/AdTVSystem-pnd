@@ -135,4 +135,26 @@ class DeviceSettingsParserTest {
         assertEquals(100, stringLongOverflow!!.soundDisplay.volume)
         assertEquals(0, stringLongOverflow.soundDisplay.brightness)
     }
+
+    @Test
+    fun `parse supports WebPanel wifiSsid and proxyUrl aliases in network_settings`() {
+        val json = """
+            {
+              "power_on": 1,
+              "network_settings": {
+                "mode": "static",
+                "wifiSsid": "AdTV-Guest-5G",
+                "proxyUrl": "http://webpanel-proxy.local:3128",
+                "dns": "8.8.8.8"
+              }
+            }
+        """.trimIndent()
+
+        val parsed = DeviceSettingsParser.parse(json)
+        assertNotNull(parsed)
+        assertEquals("static", parsed!!.network.mode)
+        assertEquals("AdTV-Guest-5G", parsed.network.ssid)
+        assertEquals("http://webpanel-proxy.local:3128", parsed.network.proxy)
+        assertEquals("8.8.8.8", parsed.network.dns)
+    }
 }

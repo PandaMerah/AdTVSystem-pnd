@@ -324,7 +324,7 @@ fetch('./config.json', { cache: 'no-store' })
   );
   await fs.writeFile(
     path.join(artifactsRoot, 'WebPanel', 'src', 'pages', 'PlayerPage.tsx'),
-    `// localStorage emergencyContact registrationCode Unpaired Screen Ready\nexport function PlayerPage() { return null; }\n`
+    `// localStorage emergencyContact registrationCode Unpaired Screen Ready\nexport function isWithinWorkingHours(workingHours, nowDate = new Date()) {\n  if (!workingHours || !workingHours.enabled) return true;\n  if (Array.isArray(workingHours.days) && workingHours.days.length === 0) return false;\n  return true;\n}\nexport function PlayerPage() { return null; }\n`
   );
 
   await fs.writeFile(
@@ -429,6 +429,7 @@ object PairingStateMachine {
   await fs.writeFile(
     path.join(artifactsRoot, 'TV APK', 'app', 'src', 'main', 'java', 'com', 'adtv', 'kiosk', 'MainActivity.kt'),
     `class MainActivity {
+  private fun isUiDestroyed(): Boolean = isDestroyed || isFinishing
   @JavascriptInterface fun getTelemetryJson(): String = "{}"
   @JavascriptInterface fun saveEmergencyContact(json: String) {}
   @JavascriptInterface fun applyDeviceSettings(json: String) {}
@@ -439,6 +440,18 @@ object PairingStateMachine {
   }
 }
 `
+  );
+  await fs.writeFile(
+    path.join(artifactsRoot, 'TV APK', 'app', 'src', 'main', 'java', 'com', 'adtv', 'kiosk', 'DeviceSyncClient.kt'),
+    `class DeviceSyncClient {\n  fun triggerImmediateSync() {\n    if (!running.get()) return\n    try { scheduler?.execute { syncPlayerConfigOnce() } } catch (_: RejectedExecutionException) {}\n  }\n}\n`
+  );
+  await fs.writeFile(
+    path.join(artifactsRoot, 'TV APK', 'app', 'src', 'main', 'java', 'com', 'adtv', 'kiosk', 'ApkUpdater.kt'),
+    `object ApkUpdater {\n  private fun downloadAndHash(downloadUrl: String, outFile: File): String {\n    if (code !in 200..299) throw IOException("HTTP $code")\n    try { return "" } finally { conn.disconnect() }\n  }\n  private fun installSilently(context: Context, apkFile: File) {\n    try { session.commit(pi) } catch (e: Exception) { session.abandon(); throw e } finally { session.close() }\n  }\n}\n`
+  );
+  await fs.writeFile(
+    path.join(artifactsRoot, 'TV APK', 'app', 'src', 'main', 'java', 'com', 'adtv', 'kiosk', 'logic', 'DeviceSettingsParser.kt'),
+    `object DeviceSettingsParser {\n  private fun parseNetwork(obj: JSONObject?) {\n    val ssid = optSafeString(obj, "ssid").ifEmpty { optSafeString(obj, "wifiSsid") }\n    val proxy = optSafeString(obj, "proxy").ifEmpty { optSafeString(obj, "proxyUrl") }\n  }\n}\n`
   );
   await fs.writeFile(
     path.join(artifactsRoot, 'TV APK', 'app', 'src', 'main', 'java', 'com', 'adtv', 'kiosk', 'DeviceTelemetry.kt'),
@@ -585,9 +598,31 @@ export async function startContractStub(options = {}) {
   ]);
 
   const devicesMap = new Map();
+  const apkReleases = [];
   const usedCodes = new Set();
   const sseClients = new Map();
   const openControllers = new Set();
+  let alertEvalChain = Promise.resolve();
+
+  function parsePowerOnStub(val) {
+    if (val === 0 || val === false) return 0;
+    if (val === 1 || val === true) return 1;
+    if (typeof val === 'string') {
+      const s = val.trim().toLowerCase();
+      if (s === '0' || s === 'false') return 0;
+      if (s === '1' || s === 'true') return 1;
+    }
+    return null;
+  }
+
+  function parseStrictIntStub(val) {
+    if (typeof val === 'number') return Number.isFinite(val) && Number.isInteger(val) ? val : null;
+    if (typeof val === 'string' && val.trim() !== '') {
+      const n = Number(val);
+      return Number.isFinite(n) && Number.isInteger(n) ? n : null;
+    }
+    return null;
+  }
 
   function generateUniqueCode() {
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -871,8 +906,43 @@ export async function startContractStub(options = {}) {
         const full = path.join(uploadsDir, safe);
         if (!fsSync.existsSync(full)) return jsonRes(res, 404, { error: 'Not found' });
         const buf = await fs.readFile(full);
-        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': buf.length });
+        const ext = path.extname(safe).toLowerCase();
+        const safeInline = new Set([
+          '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.avif',
+          '.mp4', '.webm', '.mov', '.m4v', '.ogv', '.pdf',
+        ]);
+        const headers = {
+          'Content-Type': ext === '.svg' ? 'image/svg+xml' : 'application/octet-stream',
+          'Content-Length': buf.length,
+          'X-Content-Type-Options': 'nosniff',
+        };
+        if (!safeInline.has(ext)) {
+          headers['Content-Security-Policy'] = "sandbox; default-src 'none'";
+          headers['Content-Disposition'] = 'attachment';
+        }
+        res.writeHead(200, headers);
         return res.end(buf);
+      }
+
+      if (method === 'GET' && pathname === '/api/apk/latest') {
+        if (apkReleases.length === 0) return jsonRes(res, 404, { error: 'No APK release published yet' });
+        const latest = [...apkReleases].sort((a, b) => b.version_code - a.version_code)[0];
+        const rawProto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim().toLowerCase();
+        const proto = rawProto === 'https' || rawProto === 'http' ? rawProto : 'http';
+        const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1').split(',')[0].trim();
+        const host = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) ? rawHost : (req.headers.host || '127.0.0.1');
+        return jsonRes(res, 200, {
+          id: latest.id,
+          versionCode: latest.version_code,
+          versionName: latest.version_name,
+          filename: latest.filename,
+          sizeBytes: latest.size_bytes,
+          sha256: latest.sha256,
+          changelog: latest.changelog,
+          mandatory: Boolean(latest.mandatory),
+          downloadUrl: latest.download_url || `${proto}://${host}/api/apk/download/${encodeURIComponent(latest.filename)}`,
+          createdAt: latest.created_at,
+        });
       }
 
       if (pathname.startsWith('/api/admin/')) {
@@ -922,7 +992,11 @@ export async function startContractStub(options = {}) {
         targetDev.settings_revision += 1;
 
         broadcastSSE('registered', { deviceId: targetDev.id, ts: Date.now() }, targetDev.id);
-        broadcastSSE('config-updated', { deviceId: targetDev.id, ts: Date.now() }, targetDev.id);
+        broadcastSSE(
+          'config-updated',
+          { deviceId: targetDev.id, settingsRevision: targetDev.settings_revision, ts: Date.now() },
+          targetDev.id
+        );
         return jsonRes(res, 200, { device: sanitizeDeviceForAdmin(targetDev, Date.now()) });
       }
 
@@ -944,8 +1018,11 @@ export async function startContractStub(options = {}) {
         const id = decodeURIComponent(devCmdMatch[1]);
         const raw = await readRawBody(req);
         const body = raw.length ? JSON.parse(raw.toString('utf8')) : {};
-        const cmd = body.command;
-        if (!['reload', 'apk-update', 'power-off', 'power-on'].includes(cmd)) {
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return jsonRes(res, 400, { error: 'Request body must be a JSON object' });
+        }
+        const cmd = body.command === undefined ? 'reload' : body.command;
+        if (typeof cmd !== 'string' || !['reload', 'apk-update', 'power-off', 'power-on'].includes(cmd)) {
           return jsonRes(res, 400, { error: 'Unknown command' });
         }
         if (id !== 'all' && !devicesMap.has(id)) {
@@ -1004,7 +1081,11 @@ export async function startContractStub(options = {}) {
         if (body.name !== undefined) d.name = String(body.name);
         if (body.location !== undefined) d.location = String(body.location);
         if (body.playlist_id !== undefined) d.playlist_id = body.playlist_id;
-        if (body.power_on !== undefined) d.power_on = body.power_on ? 1 : 0;
+        if (body.power_on !== undefined) {
+          const parsedPwr = parsePowerOnStub(body.power_on);
+          if (parsedPwr === null) return jsonRes(res, 400, { error: 'power_on must be a boolean or 0/1' });
+          d.power_on = parsedPwr;
+        }
         if (body.network_settings !== undefined) d.network_settings = body.network_settings;
         if (body.working_hours !== undefined) d.working_hours = body.working_hours;
         if (body.offline_alert_minutes !== undefined) d.offline_alert_minutes = Number(body.offline_alert_minutes);
@@ -1013,7 +1094,7 @@ export async function startContractStub(options = {}) {
         if (body.drive_config !== undefined) d.drive_config = body.drive_config;
 
         d.settings_revision += 1;
-        broadcastSSE('config-updated', { deviceId: id, ts: Date.now() }, id);
+        broadcastSSE('config-updated', { deviceId: id, settingsRevision: d.settings_revision, ts: Date.now() }, id);
         return jsonRes(res, 200, sanitizeDeviceForAdmin(d, Date.now()));
       }
 
@@ -1098,14 +1179,57 @@ export async function startContractStub(options = {}) {
           }
         }
 
-        const mime = file.mimetype || 'application/octet-stream';
-        const type = mime.startsWith('video/')
-          ? 'video'
-          : mime === 'application/pdf' || file.originalname.toLowerCase().endsWith('.pdf')
-            ? 'document'
-            : 'image';
+        const rawMime = String(file.mimetype || '');
+        const mime = rawMime.split(';')[0].trim().toLowerCase();
+        const ext = path.extname(String(file.originalname || '').trim()).toLowerCase();
+        const imgExts = {
+          '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+          '.webp': 'image/webp', '.svg': 'image/svg+xml', '.svgz': 'image/svg+xml',
+          '.bmp': 'image/bmp', '.avif': 'image/avif', '.ico': 'image/x-icon',
+        };
+        const safeImgMimes = new Set([...Object.values(imgExts), 'image/jpg', 'image/x-png', 'image/pjpeg', 'image/x-ms-bmp', 'image/vnd.microsoft.icon']);
+        const vidExts = {
+          '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.m4v': 'video/x-m4v',
+          '.mkv': 'video/x-matroska', '.avi': 'video/x-msvideo', '.ogv': 'video/ogg',
+          '.mpeg': 'video/mpeg', '.mpg': 'video/mpeg', '.3gp': 'video/3gpp',
+        };
+        const safeVidMimes = new Set([...Object.values(vidExts), 'video/mp4v-es']);
+
+        let type = null;
+        let resolvedMime = mime;
+        if (mime.startsWith('image/')) {
+          if (!safeImgMimes.has(mime) || (ext !== '' && !imgExts[ext])) {
+            return jsonRes(res, 400, { error: `Unsupported image upload (${mime} / ${ext})` });
+          }
+          type = 'image';
+        } else if (mime.startsWith('video/')) {
+          if (!safeVidMimes.has(mime) || (ext !== '' && !vidExts[ext])) {
+            return jsonRes(res, 400, { error: `Unsupported video upload (${mime} / ${ext})` });
+          }
+          type = 'video';
+        } else if (mime === 'application/pdf' || mime === 'application/x-pdf') {
+          if (ext !== '' && ext !== '.pdf') {
+            return jsonRes(res, 400, { error: `Unsupported PDF upload (${ext})` });
+          }
+          type = 'document';
+          resolvedMime = 'application/pdf';
+        } else if (!mime || mime === 'application/octet-stream' || mime === 'binary/octet-stream') {
+          if (ext === '.pdf') {
+            type = 'document';
+            resolvedMime = 'application/pdf';
+          } else if (imgExts[ext]) {
+            type = 'image';
+            resolvedMime = imgExts[ext];
+          } else if (vidExts[ext]) {
+            type = 'video';
+            resolvedMime = vidExts[ext];
+          }
+        }
+        if (!type) {
+          return jsonRes(res, 400, { error: `Unsupported file type (${mime || ext || 'unknown'})` });
+        }
+
         const id = `media-${crypto.randomUUID().slice(0, 8)}`;
-        const ext = path.extname(file.originalname) || '';
         const storedName = `${Date.now()}-${id}${ext}`;
         await fs.writeFile(path.join(uploadsDir, storedName), file.buffer);
         const url =
@@ -1120,7 +1244,7 @@ export async function startContractStub(options = {}) {
           url,
           embed_url: null,
           filename: storedName,
-          mime_type: mime,
+          mime_type: resolvedMime,
           size_bytes: file.size,
           storage_account: storageAccount,
           storageProvider,
@@ -1243,6 +1367,14 @@ export async function startContractStub(options = {}) {
       if (method === 'POST' && pathname === '/api/admin/playlists') {
         const raw = await readRawBody(req);
         const body = raw.length ? JSON.parse(raw.toString('utf8')) : {};
+        const showClock = body.show_clock !== undefined ? parsePowerOnStub(body.show_clock) : 1;
+        if (showClock === null) {
+          return jsonRes(res, 400, { error: 'show_clock must be a boolean or 0/1' });
+        }
+        const showBranding = body.show_branding !== undefined ? parsePowerOnStub(body.show_branding) : 1;
+        if (showBranding === null) {
+          return jsonRes(res, 400, { error: 'show_branding must be a boolean or 0/1' });
+        }
         const id = `pl-${crypto.randomUUID().slice(0, 8)}`;
         const pl = {
           id,
@@ -1252,8 +1384,8 @@ export async function startContractStub(options = {}) {
           ticker_speed: Number(body.ticker_speed || 35),
           bg_color: body.bg_color || '#09090b',
           accent_color: body.accent_color || '#6366f1',
-          show_clock: body.show_clock === false || body.show_clock === 0 ? 0 : 1,
-          show_branding: body.show_branding === false || body.show_branding === 0 ? 0 : 1,
+          show_clock: showClock,
+          show_branding: showBranding,
           branding_title: body.branding_title || 'AdTV Signage',
           sidebar_title: body.sidebar_title || 'Info Panel',
           sidebar_body: body.sidebar_body || '',
@@ -1307,6 +1439,14 @@ export async function startContractStub(options = {}) {
         if (!pl) return jsonRes(res, 404, { error: 'Playlist not found' });
         const raw = await readRawBody(req);
         const body = raw.length ? JSON.parse(raw.toString('utf8')) : {};
+        const showClock = body.show_clock !== undefined ? parsePowerOnStub(body.show_clock) : pl.show_clock;
+        if (showClock === null) {
+          return jsonRes(res, 400, { error: 'show_clock must be a boolean or 0/1' });
+        }
+        const showBranding = body.show_branding !== undefined ? parsePowerOnStub(body.show_branding) : pl.show_branding;
+        if (showBranding === null) {
+          return jsonRes(res, 400, { error: 'show_branding must be a boolean or 0/1' });
+        }
         Object.assign(pl, {
           name: body.name ?? pl.name,
           layout: body.layout ?? pl.layout,
@@ -1314,6 +1454,8 @@ export async function startContractStub(options = {}) {
           ticker_speed: body.ticker_speed ?? pl.ticker_speed,
           bg_color: body.bg_color ?? pl.bg_color,
           accent_color: body.accent_color ?? pl.accent_color,
+          show_clock: showClock,
+          show_branding: showBranding,
           sidebar_title: body.sidebar_title ?? pl.sidebar_title,
           sidebar_body: body.sidebar_body ?? pl.sidebar_body,
           branding_title: body.branding_title ?? pl.branding_title,
@@ -1335,63 +1477,139 @@ export async function startContractStub(options = {}) {
         return jsonRes(res, 200, { ok: true });
       }
 
+      if (method === 'POST' && pathname === '/api/admin/apk/upload') {
+        const raw = await readRawBody(req);
+        const { fields, file } = parseMultipart(raw, req.headers['content-type']);
+        if (!file) return jsonRes(res, 400, { error: 'No APK file uploaded' });
+        const versionCode = parseStrictIntStub(fields.versionCode);
+        const versionName = String(fields.versionName || '').trim();
+        if (versionCode === null || versionCode < 1 || !versionName) {
+          return jsonRes(res, 400, { error: 'Valid integer versionCode >= 1 and versionName are required' });
+        }
+        if (apkReleases.some((r) => r.version_code === versionCode)) {
+          return jsonRes(res, 409, { error: 'Duplicate versionCode' });
+        }
+        const sha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
+        const created = {
+          id: `apk-${crypto.randomUUID().slice(0, 8)}`,
+          version_code: versionCode,
+          version_name: versionName,
+          filename: `${Date.now()}-${file.originalname}`,
+          download_url: null,
+          size_bytes: file.size,
+          sha256,
+          changelog: String(fields.changelog || '').trim(),
+          mandatory: fields.mandatory === 'true' ? 1 : 0,
+          created_at: Date.now(),
+        };
+        apkReleases.push(created);
+        return jsonRes(res, 201, created);
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/apk/url') {
+        const raw = await readRawBody(req);
+        const body = raw.length ? JSON.parse(raw.toString('utf8')) : {};
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return jsonRes(res, 400, { error: 'Request body must be a JSON object' });
+        }
+        const versionCode = parseStrictIntStub(body.versionCode);
+        const versionName = typeof body.versionName === 'string' ? body.versionName.trim() : '';
+        const downloadUrl = typeof body.downloadUrl === 'string' ? body.downloadUrl.trim() : '';
+        if (versionCode === null || versionCode < 1 || !versionName || !downloadUrl) {
+          return jsonRes(res, 400, { error: 'Valid integer versionCode >= 1, versionName, and downloadUrl are required' });
+        }
+        let parsedApkUrl;
+        try {
+          parsedApkUrl = new URL(downloadUrl);
+        } catch {
+          return jsonRes(res, 400, { error: 'Invalid downloadUrl' });
+        }
+        if (!['http:', 'https:'].includes(parsedApkUrl.protocol)) {
+          return jsonRes(res, 400, { error: 'Unsafe downloadUrl protocol' });
+        }
+        if (apkReleases.some((r) => r.version_code === versionCode)) {
+          return jsonRes(res, 409, { error: 'Duplicate versionCode' });
+        }
+        const created = {
+          id: `apk-${crypto.randomUUID().slice(0, 8)}`,
+          version_code: versionCode,
+          version_name: versionName,
+          filename: path.basename(downloadUrl.split('?')[0]) || `adtv-${versionName}.apk`,
+          download_url: downloadUrl,
+          size_bytes: 0,
+          sha256: String(body.sha256 || '').trim().toLowerCase(),
+          changelog: String(body.changelog || '').trim(),
+          mandatory: body.mandatory ? 1 : 0,
+          created_at: Date.now(),
+        };
+        apkReleases.push(created);
+        return jsonRes(res, 201, created);
+      }
+
       if (method === 'POST' && pathname === '/api/admin/alerts/check') {
         const raw = await readRawBody(req);
         const body = raw.length ? JSON.parse(raw.toString('utf8')) : {};
         const now = Number(body.now || Date.now());
-        const sent = [];
-        const errors = [];
-        let evaluated = 0;
         const useSmtp =
           String(envOverrides.ALERT_MAIL_TRANSPORT || '').toLowerCase() === 'smtp' &&
           Boolean(envOverrides.SMTP_HOST);
 
-        for (const d of devicesMap.values()) {
-          if (d.registered !== 1) continue;
-          const mins = Number(d.offline_alert_minutes || 0);
-          const email = String(d.offline_alert_email || '').trim();
-          if (mins <= 0 || !email || !email.includes('@')) continue;
-          if (!d.last_seen || d.last_seen <= 0) continue;
-          if (d.offline_alert_sent_at) continue;
-          evaluated += 1;
-          const thresholdMs = Math.round(mins * 60_000);
-          if (now - d.last_seen < thresholdMs) continue;
+        const result = await (alertEvalChain = alertEvalChain.catch(() => {}).then(async () => {
+          const sent = [];
+          const errors = [];
+          let evaluated = 0;
 
-          const offlineMinutes = Math.floor((now - d.last_seen) / 60_000);
-          const subject = `[AdTV Alert] Screen "${d.name}" (${d.id}) is offline`;
-          const text = `Screen ${d.name} (${d.id}) has been offline for at least ${offlineMinutes} minute(s) (threshold: ${mins}m).`;
-          const html = `<p>${text}</p>`;
+          for (const d of devicesMap.values()) {
+            if (d.registered !== 1) continue;
+            const mins = Number(d.offline_alert_minutes || 0);
+            const email = String(d.offline_alert_email || '').trim();
+            if (mins <= 0 || !email || !email.includes('@')) continue;
+            if (!d.last_seen || d.last_seen <= 0) continue;
+            if (d.offline_alert_sent_at) continue;
+            evaluated += 1;
+            const thresholdMs = Math.round(mins * 60_000);
+            const snapLastSeen = d.last_seen;
+            if (now - snapLastSeen < thresholdMs) continue;
 
-          if (useSmtp) {
-            try {
-              await sendStubSmtpMail({
-                host: envOverrides.SMTP_HOST,
-                port: envOverrides.SMTP_PORT || 587,
-                from: envOverrides.SMTP_FROM || 'alerts@adtv.local',
-                to: email,
-                subject,
-                text,
-                html,
-              });
-            } catch (smtpErr) {
-              errors.push({
-                deviceId: d.id,
-                email,
-                error: smtpErr instanceof Error ? smtpErr.message : String(smtpErr),
-              });
-              continue;
+            const offlineMinutes = Math.floor((now - snapLastSeen) / 60_000);
+            const subject = `[AdTV Alert] Screen "${d.name}" (${d.id}) is offline`;
+            const text = `Screen ${d.name} (${d.id}) has been offline for at least ${offlineMinutes} minute(s) (threshold: ${mins}m).`;
+            const html = `<p>${text}</p>`;
+
+            if (useSmtp) {
+              try {
+                await sendStubSmtpMail({
+                  host: envOverrides.SMTP_HOST,
+                  port: envOverrides.SMTP_PORT || 587,
+                  from: envOverrides.SMTP_FROM || 'alerts@adtv.local',
+                  to: email,
+                  subject,
+                  text,
+                  html,
+                });
+              } catch (smtpErr) {
+                errors.push({
+                  deviceId: d.id,
+                  email,
+                  error: smtpErr instanceof Error ? smtpErr.message : String(smtpErr),
+                });
+                continue;
+              }
             }
-          }
 
-          d.offline_alert_sent_at = now;
-          sent.push({
-            deviceId: d.id,
-            email,
-            offlineMinutes,
-            thresholdMinutes: mins,
-          });
-        }
-        return jsonRes(res, 200, { ok: true, checkedAt: now, evaluated, sent, skipped: [], errors });
+            if (d.last_seen <= snapLastSeen) {
+              d.offline_alert_sent_at = now;
+            }
+            sent.push({
+              deviceId: d.id,
+              email,
+              offlineMinutes,
+              thresholdMinutes: mins,
+            });
+          }
+          return { ok: true, checkedAt: now, evaluated, sent, skipped: [], errors };
+        }));
+        return jsonRes(res, 200, result);
       }
 
       if (method === 'GET' && (pathname === '/' || pathname.startsWith('/player/') || pathname.startsWith('/tv/'))) {

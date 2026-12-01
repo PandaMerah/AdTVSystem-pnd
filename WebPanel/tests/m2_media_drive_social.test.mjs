@@ -1370,4 +1370,166 @@ describe('Milestone M2 — Media Types, Google Drive Adapter & Social Links JSON
       assert.equal(lockedValue, 'reentrant-case-ok');
     }
   });
+
+  it('11. Tier 5 hardening: sets sandboxed/nosniff/attachment headers for /uploads/*.svg and cleans up local files on DB failure', async () => {
+    // 1) SVG upload returns 201 and /uploads/*.svg serves hardened headers
+    const svgUp = await uploadMultipart('/api/admin/media/upload', {
+      token: adminToken,
+      filename: 'xss-test.svg',
+      mimeType: 'image/svg+xml',
+      buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'),
+      fields: { title: 'SVG Hardening Test' },
+    });
+    assert.equal(svgUp.status, 201);
+    assert.ok(svgUp.data.url.startsWith('/uploads/') && svgUp.data.url.endsWith('.svg'));
+
+    const svgRes = await fetch(`${baseUrl}${svgUp.data.url}`);
+    assert.equal(svgRes.status, 200);
+    assert.equal(svgRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(svgRes.headers.get('content-security-policy') || '', /sandbox/i);
+    assert.match(svgRes.headers.get('content-disposition') || '', /attachment/i);
+
+    // 2) Forced createMedia failure after local file save cleans up disk file in uploads/
+    const dbFailDir = path.join(tmpRoot, 'db-fail-cleanup');
+    fs.mkdirSync(dbFailDir, { recursive: true });
+    const cleanupScript = `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import assert from 'node:assert/strict';
+      import { DatabaseSync } from 'node:sqlite';
+
+      process.env.DATA_DIR = ${JSON.stringify(dbFailDir)};
+      process.env.ADTV_NO_LISTEN = '1';
+      process.env.ALERT_MAIL_TRANSPORT = 'memory';
+
+      const dbMod = await import('./server/db.mjs');
+      const srvMod = await import('./server/index.mjs');
+      await dbMod.ensureDb();
+
+      // Inject a BEFORE INSERT trigger on media to simulate a DB failure after multer writes to disk
+      const sql = new DatabaseSync(path.join(${JSON.stringify(dbFailDir)}, 'adtv.db'));
+      sql.exec(\`
+        CREATE TRIGGER fail_media_insert BEFORE INSERT ON media
+        WHEN NEW.title = '__FORCE_DB_FAILURE__'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated DB failure');
+        END;
+      \`);
+      sql.close();
+
+      const srv = srvMod.startServer({ port: 0, host: '127.0.0.1', enableMonitor: false });
+      await new Promise((r) => (srv.listening ? r() : srv.once('listening', r)));
+      const url = 'http://127.0.0.1:' + srv.address().port;
+
+      try {
+        const login = await fetch(url + '/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: process.env.ADMIN_PASSWORD || 'admin123' }),
+        });
+        const { token } = await login.json();
+
+        const uploadsBefore = fs.readdirSync(dbMod.getUploadsDir());
+        const form = new FormData();
+        form.append('title', '__FORCE_DB_FAILURE__');
+        form.append('file', new Blob([Buffer.from('PNG_BYTES')], { type: 'image/png' }), 'leak-check.png');
+        const upRes = await fetch(url + '/api/admin/media/upload', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + token },
+          body: form,
+        });
+        assert.equal(upRes.status, 500);
+        const uploadsAfter = fs.readdirSync(dbMod.getUploadsDir());
+        assert.deepEqual(uploadsAfter, uploadsBefore);
+      } finally {
+        await srvMod.stopServer();
+        dbMod.closeDb();
+      }
+    `;
+    const webPanelRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+    const cleanupRes = await execFileAsync(process.execPath, ['--input-type=module', '-e', cleanupScript], {
+      cwd: webPanelRoot,
+      env: { ...process.env, ADTV_NO_LISTEN: '1' },
+    });
+    assert.ok(cleanupRes.stdout.includes('AdTV WebPanel server running'));
+  });
+
+  it('12. Tier 5 N1 regression: rejects disguised active-web uploads (.xhtml/.xml/.shtml) with 400 + disk cleanup and enforces non-inline CSP/disposition fallback on /uploads', async () => {
+    const uploadsBefore = fs.readdirSync(getUploadsDir());
+    const mediaBefore = (await apiJson('/api/admin/media', { token: adminToken })).data.length;
+
+    const disguisedCases = [
+      { filename: 'xss.xhtml', mimeType: 'image/png', body: '<html xmlns="http://www.w3.org/1999/xhtml"><script>alert(1)</script></html>' },
+      { filename: 'xss.xht', mimeType: 'image/jpeg', body: '<html xmlns="http://www.w3.org/1999/xhtml"><script>alert(1)</script></html>' },
+      { filename: 'xss.xml', mimeType: 'image/png', body: '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>' },
+      { filename: 'xss.xsl', mimeType: 'image/png', body: '<xsl:stylesheet/>' },
+      { filename: 'xss.xslt', mimeType: 'image/png', body: '<xsl:stylesheet/>' },
+      { filename: 'xss.shtml', mimeType: 'image/png', body: '<!--#exec cmd="id"--><script>alert(1)</script>' },
+      { filename: 'xss.shtm', mimeType: 'image/png', body: '<script>alert(1)</script>' },
+      { filename: 'xss.mhtml', mimeType: 'image/png', body: 'From: a' },
+      { filename: 'xss.mht', mimeType: 'image/png', body: 'From: a' },
+      { filename: 'xss.html', mimeType: 'image/png', body: '<script>alert(1)</script>' },
+      { filename: 'xss.xhtml', mimeType: 'video/mp4', body: '<script>alert(1)</script>' },
+      { filename: 'xss.xhtml', mimeType: 'application/pdf', body: '<script>alert(1)</script>' },
+      { filename: 'mismatch.png', mimeType: 'application/pdf', body: '%PDF-1.4' },
+      { filename: 'mismatch.svg', mimeType: 'video/mp4', body: '<svg/>' },
+    ];
+
+    for (const tc of disguisedCases) {
+      const res = await uploadMultipart('/api/admin/media/upload', {
+        token: adminToken,
+        filename: tc.filename,
+        mimeType: tc.mimeType,
+        buffer: Buffer.from(tc.body),
+        fields: { title: `Disguised ${tc.filename}` },
+      });
+      assert.equal(res.status, 400, `Expected 400 for ${tc.filename} (${tc.mimeType}), got ${res.status}: ${res.text}`);
+      assert.ok(res.data?.error);
+    }
+
+    // Zero orphan files written to disk and zero media rows inserted
+    assert.deepEqual(fs.readdirSync(getUploadsDir()), uploadsBefore);
+    assert.equal((await apiJson('/api/admin/media', { token: adminToken })).data.length, mediaBefore);
+
+    // Direct unit checks on detectUploadedMediaType
+    assert.throws(
+      () => detectUploadedMediaType('image/png', 'xss.xhtml'),
+      (err) => err instanceof DriveUploadError && err.status === 400 && err.code === 'UNSUPPORTED_MEDIA_TYPE'
+    );
+    assert.throws(
+      () => detectUploadedMediaType('image/xhtml+xml', 'noext'),
+      (err) => err instanceof DriveUploadError && err.status === 400 && err.code === 'UNSUPPORTED_MEDIA_TYPE'
+    );
+    const noExtPng = detectUploadedMediaType('image/png', 'noext');
+    assert.equal(noExtPng.type, 'image');
+    assert.equal(noExtPng.mimeType, 'image/png');
+
+    // Non-inline extension (.ico) serves CSP sandbox + attachment; safe raster (.png) serves inline without attachment
+    const icoUp = await uploadMultipart('/api/admin/media/upload', {
+      token: adminToken,
+      filename: 'favicon.ico',
+      mimeType: 'image/x-icon',
+      buffer: Buffer.from([0, 0, 1, 0]),
+      fields: { title: 'Favicon ICO' },
+    });
+    assert.equal(icoUp.status, 201);
+    const icoRes = await fetch(`${baseUrl}${icoUp.data.url}`);
+    assert.equal(icoRes.status, 200);
+    assert.equal(icoRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(icoRes.headers.get('content-security-policy') || '', /sandbox/i);
+    assert.match(icoRes.headers.get('content-disposition') || '', /attachment/i);
+
+    const pngUp = await uploadMultipart('/api/admin/media/upload', {
+      token: adminToken,
+      filename: 'safe-inline.png',
+      mimeType: 'image/png',
+      buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+      fields: { title: 'Safe Inline PNG' },
+    });
+    assert.equal(pngUp.status, 201);
+    const pngRes = await fetch(`${baseUrl}${pngUp.data.url}`);
+    assert.equal(pngRes.status, 200);
+    assert.equal(pngRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(pngRes.headers.get('content-disposition'), null);
+  });
 });

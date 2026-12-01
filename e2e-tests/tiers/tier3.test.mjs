@@ -254,9 +254,7 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (15 tests)', () => {
 
       const { stats: sOnline } = await getDashboardStats(client);
       const { stats: offStats } = await getDashboardStats(client, `?now=${t0 + 200_000}`);
-      if (target.mode === 'self-check' || (offStats && offStats.offline > sOnline.offline)) {
-        assert.ok(offStats && offStats.offline >= 1, 'Dashboard ?now=t0+200000 must report device offline');
-      }
+      assert.ok(offStats && offStats.offline > sOnline.offline, 'Dashboard ?now=t0+200000 must report device offline');
 
       const chk = await client.json('/api/admin/alerts/check', {
         method: 'POST',
@@ -329,16 +327,28 @@ describe('Tier 3 — Cross-Feature Pairwise Combinations (15 tests)', () => {
     const sse = await client.openSseStream(devId);
     try {
       await sse.waitForEvent('connected');
-      await client.json('/api/admin/devices/register', {
+      const regRes = await client.json('/api/admin/devices/register', {
         method: 'POST',
         body: { registrationCode: p0.data.registrationCode, name: 'Pair 09 TV' },
       });
+      assert.ok([200, 201].includes(regRes.status));
+      const regRev = Number(regRes.data?.device?.settings_revision || 1);
+
       const ec = { enabled: true, name: 'Support', phone: '555-0100', email: 'sup@adtv.io', message: 'Call Support' };
-      await client.json(`/api/admin/devices/${devId}`, {
+      const putRes = await client.json(`/api/admin/devices/${devId}`, {
         method: 'PUT',
         body: { emergency_contact: ec },
       });
-      await sse.waitForEvent('config-updated', null, 4000);
+      assert.equal(putRes.status, 200);
+      const putRev = Number(putRes.data?.settings_revision || regRev + 1);
+      assert.ok(putRev > regRev, 'PUT emergency_contact must bump settings_revision');
+
+      const evt = await sse.waitForEvent(
+        'config-updated',
+        (e) => Number(e.data?.settingsRevision || 0) >= putRev,
+        4000
+      );
+      assert.ok(Number(evt.data?.settingsRevision) >= putRev);
       const p1 = await client.json(`/api/player/${devId}`, { withAuth: false });
       assert.equal(p1.data.registered, true);
       assert.deepEqual(p1.data.emergencyContact ?? p1.data.device?.emergency_contact, ec);

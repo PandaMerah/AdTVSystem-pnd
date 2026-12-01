@@ -8,9 +8,22 @@ export function App() {
   const [authed, setAuthed] = useState(() => Boolean(getToken()));
   const pathname = window.location.pathname;
 
-  if (pathname.startsWith('/player') || pathname.startsWith('/tv')) {
+  const isPlayerPath =
+    pathname === '/player' ||
+    pathname.startsWith('/player/') ||
+    pathname === '/tv' ||
+    pathname.startsWith('/tv/');
+
+  if (isPlayerPath) {
     const parts = pathname.split('/').filter(Boolean);
-    const deviceIdParam = parts.length > 1 ? decodeURIComponent(parts[1]) : undefined;
+    let deviceIdParam: string | undefined;
+    if (parts.length > 1) {
+      try {
+        deviceIdParam = decodeURIComponent(parts[1]);
+      } catch {
+        deviceIdParam = parts[1];
+      }
+    }
     return <PlayerPage deviceIdParam={deviceIdParam} />;
   }
 

@@ -17,8 +17,8 @@ import {
   CheckCircle2,
   RefreshCw,
 } from 'lucide-react';
-import { apiFetch, clearToken } from '../api';
-import type { ApkRelease, Device, MediaItem, Playlist } from '../types';
+import { apiFetch, clearToken, fetchDashboard, fetchMedia, fetchPlaylists } from '../api';
+import type { ApkRelease, DashboardStats, Device, MediaItem, Playlist } from '../types';
 import { DashboardTab, type NavTab } from '../components/DashboardTab';
 import { ScreensTab } from '../components/ScreensTab';
 import { PlaylistEditor } from '../components/PlaylistEditor';
@@ -34,6 +34,7 @@ export function AdminPage({ onLogout }: { onLogout: () => void }) {
   const [toast, setToast] = useState<string | null>(null);
 
   const [devices, setDevices] = useState<Device[]>([]);
+  const [dashboardStats, setDashboardStats] = useState<DashboardStats | null>(null);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [media, setMedia] = useState<MediaItem[]>([]);
   const [apks, setApks] = useState<ApkRelease[]>([]);
@@ -58,13 +59,14 @@ export function AdminPage({ onLogout }: { onLogout: () => void }) {
 
   const loadAll = async () => {
     try {
-      const [d, p, m, a] = await Promise.all([
-        apiFetch<Device[]>('/api/admin/devices'),
-        apiFetch<Playlist[]>('/api/admin/playlists'),
-        apiFetch<MediaItem[]>('/api/admin/media'),
+      const [dash, p, m, a] = await Promise.all([
+        fetchDashboard(),
+        fetchPlaylists(),
+        fetchMedia(),
         apiFetch<ApkRelease[]>('/api/admin/apk'),
       ]);
-      setDevices(d);
+      setDevices(dash.devices || []);
+      setDashboardStats(dash.stats || null);
       setPlaylists(p);
       setMedia(m);
       setApks(a);
@@ -249,6 +251,7 @@ export function AdminPage({ onLogout }: { onLogout: () => void }) {
           {tab === 'dashboard' && (
             <DashboardTab
               devices={devices}
+              stats={dashboardStats}
               playlists={playlists}
               media={media}
               apks={apks}
@@ -257,7 +260,7 @@ export function AdminPage({ onLogout }: { onLogout: () => void }) {
               onToast={showToast}
             />
           )}
-          {tab === 'media' && <MediaTab media={media} onRefresh={loadAll} onToast={showToast} />}
+          {tab === 'media' && <MediaTab media={media} devices={devices} onRefresh={loadAll} onToast={showToast} />}
           {tab === 'playlists' && (
             <PlaylistEditor
               playlists={playlists}

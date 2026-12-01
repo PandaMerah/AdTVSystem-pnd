@@ -148,6 +148,17 @@ export function parseStrictFiniteNumber(raw) {
   return null;
 }
 
+export function parsePowerOnValue(val) {
+  if (val === 0 || val === false) return 0;
+  if (val === 1 || val === true) return 1;
+  if (typeof val === 'string') {
+    const s = val.trim().toLowerCase();
+    if (s === '0' || s === 'false') return 0;
+    if (s === '1' || s === 'true') return 1;
+  }
+  return null;
+}
+
 function clampPercentage(val, fallback) {
   const num = parseStrictFiniteNumber(val);
   if (num === null) return fallback;
@@ -263,7 +274,7 @@ function normalizeDevice(raw) {
     registration_code: regCode || null,
     registered_at: raw.registered_at !== null && raw.registered_at !== undefined ? Number(raw.registered_at) : null,
     registered_by: raw.registered_by !== null && raw.registered_by !== undefined ? String(raw.registered_by) : null,
-    power_on: raw.power_on === 0 || raw.power_on === false ? 0 : 1,
+    power_on: parsePowerOnValue(raw.power_on) ?? 1,
     reload_at: Number(raw.reload_at || 0),
     apk_check_at: Number(raw.apk_check_at || 0),
     settings_revision: Number(raw.settings_revision || 1),
@@ -306,7 +317,7 @@ function buildDeviceRecord(data) {
     registration_code: data.registration_code ?? null,
     registered_at: data.registered_at ?? null,
     registered_by: data.registered_by ?? null,
-    power_on: data.power_on === 0 || data.power_on === false ? 0 : 1,
+    power_on: parsePowerOnValue(data.power_on) ?? 1,
     reload_at: data.reload_at ?? 0,
     apk_check_at: data.apk_check_at ?? 0,
     settings_revision: data.settings_revision ?? 1,
@@ -992,9 +1003,22 @@ export async function getPlaylistWithItems(playlistId) {
 }
 
 export async function createPlaylist(data) {
+  const parsedShowClock = data.show_clock !== undefined ? parsePowerOnValue(data.show_clock) : 1;
+  if (parsedShowClock === null) {
+    throw new ValidationError('show_clock must be a boolean or 0/1', 400);
+  }
+  const parsedShowBranding = data.show_branding !== undefined ? parsePowerOnValue(data.show_branding) : 1;
+  if (parsedShowBranding === null) {
+    throw new ValidationError('show_branding must be a boolean or 0/1', 400);
+  }
+  const normalizedData = {
+    ...data,
+    show_clock: parsedShowClock,
+    show_branding: parsedShowBranding,
+  };
   if (USE_FIREBASE) {
-    const docData = { ...data, items: [] };
-    await firestore.collection('playlists').doc(data.id).set(docData);
+    const docData = { ...normalizedData, items: [] };
+    await firestore.collection('playlists').doc(normalizedData.id).set(docData);
     return docData;
   }
   sqliteDb
@@ -1003,27 +1027,35 @@ export async function createPlaylist(data) {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
-      data.id,
-      data.name,
-      data.layout,
-      data.ticker_text,
-      data.ticker_speed,
-      data.bg_color,
-      data.accent_color,
-      data.show_clock,
-      data.show_branding,
-      data.branding_title,
-      data.sidebar_title,
-      data.sidebar_body,
-      data.revision,
-      data.updated_at
+      normalizedData.id,
+      normalizedData.name,
+      normalizedData.layout,
+      normalizedData.ticker_text,
+      normalizedData.ticker_speed,
+      normalizedData.bg_color,
+      normalizedData.accent_color,
+      normalizedData.show_clock,
+      normalizedData.show_branding,
+      normalizedData.branding_title,
+      normalizedData.sidebar_title,
+      normalizedData.sidebar_body,
+      normalizedData.revision,
+      normalizedData.updated_at
     );
-  return getPlaylistWithItems(data.id);
+  return getPlaylistWithItems(normalizedData.id);
 }
 
 export async function updatePlaylist(id, patch) {
   const rev = crypto.randomUUID().slice(0, 8);
   const now = Date.now();
+  const parsedShowClock = patch.show_clock !== undefined ? parsePowerOnValue(patch.show_clock) : undefined;
+  if (patch.show_clock !== undefined && parsedShowClock === null) {
+    throw new ValidationError('show_clock must be a boolean or 0/1', 400);
+  }
+  const parsedShowBranding = patch.show_branding !== undefined ? parsePowerOnValue(patch.show_branding) : undefined;
+  if (patch.show_branding !== undefined && parsedShowBranding === null) {
+    throw new ValidationError('show_branding must be a boolean or 0/1', 400);
+  }
   if (USE_FIREBASE) {
     const ref = firestore.collection('playlists').doc(id);
     const doc = await ref.get();
@@ -1037,8 +1069,8 @@ export async function updatePlaylist(id, patch) {
       ticker_speed: parsedSpeed !== null ? parsedSpeed : existing.ticker_speed,
       bg_color: patch.bg_color ?? existing.bg_color,
       accent_color: patch.accent_color ?? existing.accent_color,
-      show_clock: patch.show_clock !== undefined ? (patch.show_clock ? 1 : 0) : existing.show_clock,
-      show_branding: patch.show_branding !== undefined ? (patch.show_branding ? 1 : 0) : existing.show_branding,
+      show_clock: parsedShowClock !== undefined ? parsedShowClock : existing.show_clock,
+      show_branding: parsedShowBranding !== undefined ? parsedShowBranding : existing.show_branding,
       branding_title: patch.branding_title ?? existing.branding_title,
       sidebar_title: patch.sidebar_title ?? existing.sidebar_title,
       sidebar_body: patch.sidebar_body ?? existing.sidebar_body,
@@ -1067,8 +1099,8 @@ export async function updatePlaylist(id, patch) {
       parsedSpeed !== null ? parsedSpeed : existing.ticker_speed,
       patch.bg_color ?? existing.bg_color,
       patch.accent_color ?? existing.accent_color,
-      patch.show_clock !== undefined ? (patch.show_clock ? 1 : 0) : existing.show_clock,
-      patch.show_branding !== undefined ? (patch.show_branding ? 1 : 0) : existing.show_branding,
+      parsedShowClock !== undefined ? parsedShowClock : existing.show_clock,
+      parsedShowBranding !== undefined ? parsedShowBranding : existing.show_branding,
       patch.branding_title ?? existing.branding_title,
       patch.sidebar_title ?? existing.sidebar_title,
       patch.sidebar_body ?? existing.sidebar_body,
@@ -1355,104 +1387,108 @@ export function mergeDriveConfig(existingDrive, patchDrive) {
 }
 
 export async function updateDevice(id, patch = {}) {
-  const existing = await getDevice(id);
-  if (!existing) return null;
+  return withDeviceLock(id, async () => {
+    const existing = await getDevice(id);
+    if (!existing) return null;
 
-  const next = normalizeDevice({
-    ...existing,
-    name: patch.name !== undefined ? String(patch.name).trim() || existing.name : existing.name,
-    location: patch.location !== undefined ? String(patch.location).trim() : existing.location,
-    playlist_id: patch.playlist_id !== undefined ? (patch.playlist_id || null) : existing.playlist_id,
-    power_on: patch.power_on !== undefined ? (patch.power_on ? 1 : 0) : existing.power_on,
-    network_settings:
-      patch.network_settings !== undefined
-        ? normalizeNetworkSettings({ ...existing.network_settings, ...normalizeNetworkSettings(patch.network_settings) })
-        : existing.network_settings,
-    sound_display_settings:
-      patch.sound_display_settings !== undefined
-        ? normalizeSoundDisplaySettings({
-            ...existing.sound_display_settings,
-            ...safeParseJson(patch.sound_display_settings, {}),
-          })
-        : existing.sound_display_settings,
-    working_hours:
-      patch.working_hours !== undefined
-        ? normalizeWorkingHours({
-            ...existing.working_hours,
-            ...safeParseJson(patch.working_hours, {}),
-          })
-        : existing.working_hours,
-    offline_alert_minutes:
-      patch.offline_alert_minutes !== undefined
-        ? (() => {
-            const parsedAlert = parseStrictFiniteNumber(patch.offline_alert_minutes);
-            return parsedAlert !== null ? Math.max(0, parsedAlert) : existing.offline_alert_minutes;
-          })()
-        : existing.offline_alert_minutes,
-    offline_alert_email:
-      patch.offline_alert_email !== undefined
-        ? String(patch.offline_alert_email || '').trim()
-        : existing.offline_alert_email,
-    offline_alert_sent_at:
-      patch.offline_alert_sent_at !== undefined ? patch.offline_alert_sent_at : existing.offline_alert_sent_at,
-    emergency_contact:
-      patch.emergency_contact !== undefined
-        ? normalizeEmergencyContact({
-            ...existing.emergency_contact,
-            ...safeParseJson(patch.emergency_contact, {}),
-          })
-        : existing.emergency_contact,
-    drive_config: mergeDriveConfig(existing.drive_config, patch.drive_config),
-    settings_revision: Number(existing.settings_revision || 1) + 1,
+    const parsedPowerOn = patch.power_on !== undefined ? parsePowerOnValue(patch.power_on) : null;
+
+    const next = normalizeDevice({
+      ...existing,
+      name: patch.name !== undefined ? String(patch.name).trim() || existing.name : existing.name,
+      location: patch.location !== undefined ? String(patch.location).trim() : existing.location,
+      playlist_id: patch.playlist_id !== undefined ? (patch.playlist_id || null) : existing.playlist_id,
+      power_on: patch.power_on !== undefined ? (parsedPowerOn ?? existing.power_on) : existing.power_on,
+      network_settings:
+        patch.network_settings !== undefined
+          ? normalizeNetworkSettings({ ...existing.network_settings, ...normalizeNetworkSettings(patch.network_settings) })
+          : existing.network_settings,
+      sound_display_settings:
+        patch.sound_display_settings !== undefined
+          ? normalizeSoundDisplaySettings({
+              ...existing.sound_display_settings,
+              ...safeParseJson(patch.sound_display_settings, {}),
+            })
+          : existing.sound_display_settings,
+      working_hours:
+        patch.working_hours !== undefined
+          ? normalizeWorkingHours({
+              ...existing.working_hours,
+              ...safeParseJson(patch.working_hours, {}),
+            })
+          : existing.working_hours,
+      offline_alert_minutes:
+        patch.offline_alert_minutes !== undefined
+          ? (() => {
+              const parsedAlert = parseStrictFiniteNumber(patch.offline_alert_minutes);
+              return parsedAlert !== null ? Math.max(0, parsedAlert) : existing.offline_alert_minutes;
+            })()
+          : existing.offline_alert_minutes,
+      offline_alert_email:
+        patch.offline_alert_email !== undefined
+          ? String(patch.offline_alert_email || '').trim()
+          : existing.offline_alert_email,
+      offline_alert_sent_at:
+        patch.offline_alert_sent_at !== undefined ? patch.offline_alert_sent_at : existing.offline_alert_sent_at,
+      emergency_contact:
+        patch.emergency_contact !== undefined
+          ? normalizeEmergencyContact({
+              ...existing.emergency_contact,
+              ...safeParseJson(patch.emergency_contact, {}),
+            })
+          : existing.emergency_contact,
+      drive_config: mergeDriveConfig(existing.drive_config, patch.drive_config),
+      settings_revision: Number(existing.settings_revision || 1) + 1,
+    });
+
+    if (USE_FIREBASE) {
+      await firestore.collection('devices').doc(id).update(
+        stripUndefined({
+          name: next.name,
+          location: next.location,
+          playlist_id: next.playlist_id,
+          power_on: next.power_on,
+          network_settings: next.network_settings,
+          sound_display_settings: next.sound_display_settings,
+          working_hours: next.working_hours,
+          offline_alert_minutes: next.offline_alert_minutes,
+          offline_alert_email: next.offline_alert_email,
+          offline_alert_sent_at: next.offline_alert_sent_at,
+          emergency_contact: next.emergency_contact,
+          drive_config: next.drive_config,
+          settings_revision: next.settings_revision,
+        })
+      );
+      return next;
+    }
+
+    sqliteDb
+      .prepare(
+        `UPDATE devices SET
+          name = ?, location = ?, playlist_id = ?, power_on = ?,
+          network_settings = ?, sound_display_settings = ?, working_hours = ?,
+          offline_alert_minutes = ?, offline_alert_email = ?, offline_alert_sent_at = ?,
+          emergency_contact = ?, drive_config = ?, settings_revision = ?
+         WHERE id = ?`
+      )
+      .run(
+        next.name,
+        next.location,
+        next.playlist_id,
+        next.power_on,
+        JSON.stringify(next.network_settings),
+        JSON.stringify(next.sound_display_settings),
+        JSON.stringify(next.working_hours),
+        next.offline_alert_minutes,
+        next.offline_alert_email,
+        next.offline_alert_sent_at,
+        JSON.stringify(next.emergency_contact),
+        next.drive_config ? JSON.stringify(next.drive_config) : null,
+        next.settings_revision,
+        id
+      );
+    return getDevice(id);
   });
-
-  if (USE_FIREBASE) {
-    await firestore.collection('devices').doc(id).update(
-      stripUndefined({
-        name: next.name,
-        location: next.location,
-        playlist_id: next.playlist_id,
-        power_on: next.power_on,
-        network_settings: next.network_settings,
-        sound_display_settings: next.sound_display_settings,
-        working_hours: next.working_hours,
-        offline_alert_minutes: next.offline_alert_minutes,
-        offline_alert_email: next.offline_alert_email,
-        offline_alert_sent_at: next.offline_alert_sent_at,
-        emergency_contact: next.emergency_contact,
-        drive_config: next.drive_config,
-        settings_revision: next.settings_revision,
-      })
-    );
-    return next;
-  }
-
-  sqliteDb
-    .prepare(
-      `UPDATE devices SET
-        name = ?, location = ?, playlist_id = ?, power_on = ?,
-        network_settings = ?, sound_display_settings = ?, working_hours = ?,
-        offline_alert_minutes = ?, offline_alert_email = ?, offline_alert_sent_at = ?,
-        emergency_contact = ?, drive_config = ?, settings_revision = ?
-       WHERE id = ?`
-    )
-    .run(
-      next.name,
-      next.location,
-      next.playlist_id,
-      next.power_on,
-      JSON.stringify(next.network_settings),
-      JSON.stringify(next.sound_display_settings),
-      JSON.stringify(next.working_hours),
-      next.offline_alert_minutes,
-      next.offline_alert_email,
-      next.offline_alert_sent_at,
-      JSON.stringify(next.emergency_contact),
-      next.drive_config ? JSON.stringify(next.drive_config) : null,
-      next.settings_revision,
-      id
-    );
-  return getDevice(id);
 }
 
 export async function registerDeviceByCode(code, opts = {}) {
@@ -1891,33 +1927,48 @@ export async function setDeviceCommandTimestamp(targetDeviceIdOrNull, field, ts)
   if (field !== 'reload_at' && field !== 'apk_check_at') return null;
 
   if (targetDeviceIdOrNull) {
-    const existing = await getDevice(targetDeviceIdOrNull);
-    if (!existing) return null;
-    const nextRev = Number(existing.settings_revision || 1) + 1;
-    if (USE_FIREBASE) {
-      await firestore.collection('devices').doc(targetDeviceIdOrNull).update({
-        [field]: ts,
-        settings_revision: nextRev,
-      });
-      return normalizeDevice({ ...existing, [field]: ts, settings_revision: nextRev });
-    }
-    sqliteDb
-      .prepare(`UPDATE devices SET ${field} = ?, settings_revision = settings_revision + 1 WHERE id = ?`)
-      .run(ts, targetDeviceIdOrNull);
-    return getDevice(targetDeviceIdOrNull);
+    return withDeviceLock(targetDeviceIdOrNull, async () => {
+      const existing = await getDevice(targetDeviceIdOrNull);
+      if (!existing) return null;
+      const nextRev = Number(existing.settings_revision || 1) + 1;
+      if (USE_FIREBASE) {
+        await firestore.collection('devices').doc(targetDeviceIdOrNull).update({
+          [field]: ts,
+          settings_revision: nextRev,
+        });
+        return normalizeDevice({ ...existing, [field]: ts, settings_revision: nextRev });
+      }
+      sqliteDb
+        .prepare(`UPDATE devices SET ${field} = ?, settings_revision = settings_revision + 1 WHERE id = ?`)
+        .run(ts, targetDeviceIdOrNull);
+      return getDevice(targetDeviceIdOrNull);
+    });
   }
 
   if (USE_FIREBASE) {
     const snap = await firestore.collection('devices').get();
     await Promise.all(
-      snap.docs.map((d) => {
-        const curRev = Number(d.data()?.settings_revision || 1);
-        return d.ref.update({ [field]: ts, settings_revision: curRev + 1 });
-      })
+      snap.docs.map((d) =>
+        withDeviceLock(d.id, async () => {
+          const curSnap = await d.ref.get();
+          if (!curSnap.exists) return;
+          const curRev = Number(curSnap.data()?.settings_revision || 1);
+          await d.ref.update({ [field]: ts, settings_revision: curRev + 1 });
+        })
+      )
     );
     return { ok: true };
   }
-  sqliteDb.prepare(`UPDATE devices SET ${field} = ?, settings_revision = settings_revision + 1`).run(ts);
+  const ids = sqliteDb.prepare('SELECT id FROM devices').all().map((r) => r.id);
+  await Promise.all(
+    ids.map((id) =>
+      withDeviceLock(id, async () => {
+        sqliteDb
+          .prepare(`UPDATE devices SET ${field} = ?, settings_revision = settings_revision + 1 WHERE id = ?`)
+          .run(ts, id);
+      })
+    )
+  );
   return { ok: true };
 }
 
@@ -1932,51 +1983,92 @@ export async function applyDeviceCommand(targetDeviceIdOrNull, command, ts = Dat
   if (!commandPatch) return null;
 
   if (targetDeviceIdOrNull) {
-    const existing = await getDevice(targetDeviceIdOrNull);
-    if (!existing) return null;
-    const nextRev = Number(existing.settings_revision || 1) + 1;
-    if (USE_FIREBASE) {
-      await firestore
-        .collection('devices')
-        .doc(targetDeviceIdOrNull)
-        .update({ ...commandPatch, settings_revision: nextRev });
-      return normalizeDevice({ ...existing, ...commandPatch, settings_revision: nextRev });
-    }
-    const [col] = Object.keys(commandPatch);
-    const val = commandPatch[col];
-    sqliteDb
-      .prepare(`UPDATE devices SET ${col} = ?, settings_revision = settings_revision + 1 WHERE id = ?`)
-      .run(val, targetDeviceIdOrNull);
-    return getDevice(targetDeviceIdOrNull);
+    return withDeviceLock(targetDeviceIdOrNull, async () => {
+      const existing = await getDevice(targetDeviceIdOrNull);
+      if (!existing) return null;
+      const nextRev = Number(existing.settings_revision || 1) + 1;
+      if (USE_FIREBASE) {
+        await firestore
+          .collection('devices')
+          .doc(targetDeviceIdOrNull)
+          .update({ ...commandPatch, settings_revision: nextRev });
+        return normalizeDevice({ ...existing, ...commandPatch, settings_revision: nextRev });
+      }
+      const [col] = Object.keys(commandPatch);
+      const val = commandPatch[col];
+      sqliteDb
+        .prepare(`UPDATE devices SET ${col} = ?, settings_revision = settings_revision + 1 WHERE id = ?`)
+        .run(val, targetDeviceIdOrNull);
+      return getDevice(targetDeviceIdOrNull);
+    });
   }
 
   if (USE_FIREBASE) {
     const snap = await firestore.collection('devices').get();
     await Promise.all(
-      snap.docs.map((d) => {
-        const curRev = Number(d.data()?.settings_revision || 1);
-        return d.ref.update({ ...commandPatch, settings_revision: curRev + 1 });
-      })
+      snap.docs.map((d) =>
+        withDeviceLock(d.id, async () => {
+          const curSnap = await d.ref.get();
+          if (!curSnap.exists) return;
+          const curRev = Number(curSnap.data()?.settings_revision || 1);
+          await d.ref.update({ ...commandPatch, settings_revision: curRev + 1 });
+        })
+      )
     );
     return { ok: true };
   }
   const [col] = Object.keys(commandPatch);
   const val = commandPatch[col];
-  sqliteDb.prepare(`UPDATE devices SET ${col} = ?, settings_revision = settings_revision + 1`).run(val);
+  const ids = sqliteDb.prepare('SELECT id FROM devices').all().map((r) => r.id);
+  await Promise.all(
+    ids.map((id) =>
+      withDeviceLock(id, async () => {
+        sqliteDb
+          .prepare(`UPDATE devices SET ${col} = ?, settings_revision = settings_revision + 1 WHERE id = ?`)
+          .run(val, id);
+      })
+    )
+  );
   return { ok: true };
 }
 
-export async function setDeviceOfflineAlertSent(deviceId, tsOrNull) {
+export async function setDeviceOfflineAlertSent(deviceId, tsOrNull, options = {}) {
   const value = tsOrNull === null || tsOrNull === undefined ? null : Number(tsOrNull);
-  if (USE_FIREBASE) {
-    const ref = firestore.collection('devices').doc(deviceId);
-    const doc = await ref.get();
-    if (!doc.exists) return null;
-    await ref.update({ offline_alert_sent_at: value });
-    return normalizeDevice({ ...doc.data(), offline_alert_sent_at: value });
-  }
-  sqliteDb.prepare('UPDATE devices SET offline_alert_sent_at = ? WHERE id = ?').run(value, deviceId);
-  return getDevice(deviceId);
+  const expectedLastSeen =
+    options?.expectedLastSeen !== undefined && options?.expectedLastSeen !== null
+      ? Number(options.expectedLastSeen)
+      : null;
+
+  return withDeviceLock(deviceId, async () => {
+    if (USE_FIREBASE) {
+      const ref = firestore.collection('devices').doc(deviceId);
+      const doc = await ref.get();
+      if (!doc.exists) return null;
+      const current = normalizeDevice(doc.data());
+      if (
+        value !== null &&
+        expectedLastSeen !== null &&
+        Number.isFinite(expectedLastSeen) &&
+        Number(current.last_seen || 0) > expectedLastSeen
+      ) {
+        return current;
+      }
+      await ref.update({ offline_alert_sent_at: value });
+      return normalizeDevice({ ...current, offline_alert_sent_at: value });
+    }
+    const current = await getDevice(deviceId);
+    if (!current) return null;
+    if (
+      value !== null &&
+      expectedLastSeen !== null &&
+      Number.isFinite(expectedLastSeen) &&
+      Number(current.last_seen || 0) > expectedLastSeen
+    ) {
+      return current;
+    }
+    sqliteDb.prepare('UPDATE devices SET offline_alert_sent_at = ? WHERE id = ?').run(value, deviceId);
+    return getDevice(deviceId);
+  });
 }
 
 export async function getPlayerConfigForDevice(deviceId) {

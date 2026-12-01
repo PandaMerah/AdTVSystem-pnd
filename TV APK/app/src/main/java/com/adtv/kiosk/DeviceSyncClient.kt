@@ -17,6 +17,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -112,7 +113,11 @@ class DeviceSyncClient(
     }
 
     fun triggerImmediateSync() {
-        scheduler?.execute { syncPlayerConfigOnce() }
+        if (!running.get()) return
+        try {
+            scheduler?.execute { syncPlayerConfigOnce() }
+        } catch (_: RejectedExecutionException) {
+        }
     }
 
     fun stop() {

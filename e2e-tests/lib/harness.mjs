@@ -771,7 +771,15 @@ const gradleUnitTestCache = new Map();
 
 function checkCommandAvailable(cmd, args) {
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout: 10000 }, (err) => resolve(!err));
+    const isWinBatch =
+      process.platform === 'win32' && /\.(bat|cmd)$/i.test(String(cmd));
+    const spawnCmd = isWinBatch ? 'cmd.exe' : cmd;
+    const spawnArgs = isWinBatch ? ['/d', '/c', cmd, ...args] : args;
+    try {
+      execFile(spawnCmd, spawnArgs, { timeout: 10000, windowsHide: true }, (err) => resolve(!err));
+    } catch {
+      resolve(false);
+    }
   });
 }
 
@@ -821,19 +829,33 @@ export async function runGradleUnitTestsOnce(target) {
     }
 
     return new Promise((resolve) => {
-      execFile(
-        gradlew,
-        ['testDebugUnitTest', '--no-daemon'],
-        { cwd: paths.tvApkDir, timeout: 180000, maxBuffer: 10 * 1024 * 1024 },
-        (err, stdout, stderr) => {
-          resolve({
-            available: true,
-            executed: true,
-            passed: !err,
-            output: `${stdout || ''}\n${stderr || ''}`.trim(),
-          });
-        }
-      );
+      const isWin = process.platform === 'win32';
+      const cmd = isWin ? 'cmd.exe' : gradlew;
+      const args = isWin
+        ? ['/d', '/c', gradlew, 'testDebugUnitTest', '--no-daemon']
+        : ['testDebugUnitTest', '--no-daemon'];
+      try {
+        execFile(
+          cmd,
+          args,
+          { cwd: paths.tvApkDir, timeout: 180000, maxBuffer: 10 * 1024 * 1024, windowsHide: true },
+          (err, stdout, stderr) => {
+            resolve({
+              available: true,
+              executed: true,
+              passed: !err,
+              output: `${stdout || ''}\n${stderr || ''}`.trim(),
+            });
+          }
+        );
+      } catch (spawnErr) {
+        resolve({
+          available: true,
+          executed: true,
+          passed: false,
+          output: spawnErr?.message || String(spawnErr),
+        });
+      }
     });
   })();
 

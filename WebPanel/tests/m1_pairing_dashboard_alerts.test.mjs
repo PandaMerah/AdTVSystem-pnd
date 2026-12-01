@@ -30,6 +30,8 @@ const {
   closeDb,
   listDevices,
   getDevice,
+  updateDevice,
+  applyDeviceCommand,
   createMedia,
   getPlayerConfigForDevice,
   registerDeviceByCode,
@@ -45,8 +47,8 @@ let baseUrl = '';
 let adminToken = '';
 const memoryMailer = createMemoryMailer({ mode: 'memory', isConfigured: true });
 
-async function apiJson(pathname, { method = 'GET', token, body } = {}) {
-  const headers = {};
+async function apiJson(pathname, { method = 'GET', token, body, headers: extraHeaders = {} } = {}) {
+  const headers = { ...extraHeaders };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const res = await fetch(`${baseUrl}${pathname}`, {
@@ -1627,5 +1629,356 @@ describe('Milestone M1 — Core Schema, Pairing, Dashboard & Alerts Backend', ()
       });
       assert.equal(badDevPut.status, 400, `Expected 400 for PUT device ${JSON.stringify(badDevPutBody)}`);
     }
+  });
+
+  it('14. Tier 5 hardening: serializes concurrent updateDevice/commands (SQLite & Firestore), offline monitor races, APK URL/version validation, proxy headers, default-playlist protection, power_on strings, and Vercel auth', async () => {
+    // 1) Concurrent updateDevice in SQLite must not lose updates or clobber settings_revision
+    await apiJson('/api/admin/devices', {
+      method: 'POST',
+      token: adminToken,
+      body: { id: 'tv-conc-update', name: 'Conc Update TV' },
+    });
+    const beforeConc = await getDevice('tv-conc-update');
+    const revBefore = beforeConc.settings_revision;
+
+    await Promise.all([
+      updateDevice('tv-conc-update', {
+        working_hours: { enabled: true, start: '09:00', end: '17:00', days: [1, 2, 3], timezone: 'UTC' },
+      }),
+      updateDevice('tv-conc-update', {
+        emergency_contact: { enabled: true, name: 'Conc Desk', phone: '555-1212', email: 'c@adtv.io', message: 'Call' },
+      }),
+      applyDeviceCommand('tv-conc-update', 'power-off', Date.now()),
+    ]);
+
+    const afterConc = await getDevice('tv-conc-update');
+    assert.equal(afterConc.settings_revision, revBefore + 3);
+    assert.equal(afterConc.working_hours.enabled, true);
+    assert.deepEqual(afterConc.working_hours.days, [1, 2, 3]);
+    assert.equal(afterConc.emergency_contact.enabled, true);
+    assert.equal(afterConc.emergency_contact.name, 'Conc Desk');
+    assert.equal(afterConc.power_on, 0);
+
+    // 2) Concurrent updateDevice in Firestore mock (with async yields)
+    const firestoreConcurrencyScript = `
+      import module from 'node:module';
+      import assert from 'node:assert/strict';
+
+      const store = { media: new Map(), playlists: new Map(), devices: new Map(), apk_releases: new Map(), settings: new Map() };
+      const tick = () => new Promise((r) => setTimeout(r, 15));
+      function makeDocRef(col, id) {
+        return {
+          id,
+          async get() {
+            await tick();
+            const d = store[col].get(id);
+            return { exists: Boolean(d), id, data: () => (d ? structuredClone(d) : undefined) };
+          },
+          async set(data) { await tick(); store[col].set(id, structuredClone(data)); },
+          async update(patch) {
+            await tick();
+            const cur = store[col].get(id);
+            if (!cur) throw new Error('NOT_FOUND');
+            store[col].set(id, { ...cur, ...structuredClone(patch) });
+          },
+          async delete() { store[col].delete(id); },
+        };
+      }
+      function makeCol(col) {
+        return {
+          doc: (id) => makeDocRef(col, id),
+          orderBy: () => makeCol(col),
+          limit: () => makeCol(col),
+          where: () => ({ limit: () => ({ async get() { return { empty: true, docs: [] }; } }) }),
+          async get() {
+            await tick();
+            const docs = [...store[col].entries()].map(([id, v]) => ({ id, data: () => structuredClone(v), ref: makeDocRef(col, id) }));
+            return { empty: docs.length === 0, docs };
+          },
+        };
+      }
+      globalThis.__MOCK_FS_CONC__ = { collection: (n) => makeCol(n) };
+      const loaderCode = \`
+        export function resolve(specifier, context, next) {
+          if (specifier === 'firebase-admin/app' || specifier === 'firebase-admin/firestore') {
+            return { url: 'mock://' + specifier, shortCircuit: true };
+          }
+          return next(specifier, context);
+        }
+        export function load(url, context, next) {
+          if (url === 'mock://firebase-admin/app') {
+            return { format: 'module', shortCircuit: true, source: 'export const getApps = () => [1]; export const initializeApp = () => {}; export const cert = (x) => x;' };
+          }
+          if (url === 'mock://firebase-admin/firestore') {
+            return { format: 'module', shortCircuit: true, source: 'export const getFirestore = () => globalThis.__MOCK_FS_CONC__;' };
+          }
+          return next(url, context);
+        }
+      \`;
+      module.register('data:text/javascript,' + encodeURIComponent(loaderCode), import.meta.url);
+      process.env.FIREBASE_PROJECT_ID = 'mock-project';
+      process.env.FIREBASE_CLIENT_EMAIL = 'mock@example.com';
+      process.env.FIREBASE_PRIVATE_KEY = 'mock-key';
+
+      const db = await import('./server/db.mjs');
+      await db.ensureDb();
+      await db.createDevice({ id: 'fs-conc-1', name: 'FS Conc', registered: 1 });
+      const d0 = await db.getDevice('fs-conc-1');
+      await Promise.all([
+        db.updateDevice('fs-conc-1', { working_hours: { enabled: true, start: '10:00', end: '18:00', days: [2, 4], timezone: 'UTC' } }),
+        db.updateDevice('fs-conc-1', { emergency_contact: { enabled: true, name: 'FS Ops', phone: '999', email: 'fs@adtv.io', message: 'Help' } }),
+      ]);
+      const d1 = await db.getDevice('fs-conc-1');
+      assert.equal(d1.settings_revision, d0.settings_revision + 2);
+      assert.equal(d1.working_hours.enabled, true);
+      assert.equal(d1.emergency_contact.enabled, true);
+    `;
+    const webPanelRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+    const fsConcRes = await execFileAsync(process.execPath, ['--input-type=module', '-e', firestoreConcurrencyScript], {
+      cwd: webPanelRoot,
+      env: { ...process.env, ADTV_NO_LISTEN: '1' },
+    });
+    assert.equal(fsConcRes.stderr.trim(), '');
+
+    // 3) Concurrent evaluateOfflineAlerts & heartbeat-during-SMTP race
+    await apiJson('/api/admin/devices', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        id: 'tv-alert-race',
+        name: 'Alert Race TV',
+        offline_alert_minutes: 2,
+        offline_alert_email: 'race-alert@example.com',
+      },
+    });
+    const hbRace = await apiJson('/api/devices/tv-alert-race/heartbeat', {
+      method: 'POST',
+      body: { versionCode: 1 },
+    });
+    const tRace = hbRace.data.serverTime;
+
+    let mailCount = 0;
+    const slowMailer = {
+      isConfigured: true,
+      async sendMail() {
+        await new Promise((r) => setTimeout(r, 40));
+        mailCount += 1;
+        return { accepted: ['race-alert@example.com'] };
+      },
+    };
+    const [e1, e2] = await Promise.all([
+      evaluateOfflineAlerts({ db: { listDevices, setDeviceOfflineAlertSent }, mailer: slowMailer, now: tRace + 180_000 }),
+      evaluateOfflineAlerts({ db: { listDevices, setDeviceOfflineAlertSent }, mailer: slowMailer, now: tRace + 180_000 }),
+    ]);
+    assert.equal(mailCount, 1);
+    assert.equal(e1.sent.length + e2.sent.length, 1);
+
+    // Heartbeat arriving mid-SMTP-send must leave offline_alert_sent_at === null
+    await apiJson('/api/devices/tv-alert-race/heartbeat', {
+      method: 'POST',
+      body: { versionCode: 1 },
+    });
+    const tRecoveryBase = (await getDevice('tv-alert-race')).last_seen;
+    let recoveryTriggered = false;
+    const midFlightRecoveryMailer = {
+      isConfigured: true,
+      async sendMail() {
+        if (!recoveryTriggered) {
+          recoveryTriggered = true;
+          await upsertDeviceHeartbeat('tv-alert-race', { currentSlide: 'Recovered Mid-Send' });
+        }
+        return { accepted: ['race-alert@example.com'] };
+      },
+    };
+    await evaluateOfflineAlerts({
+      db: { listDevices, setDeviceOfflineAlertSent },
+      mailer: midFlightRecoveryMailer,
+      now: tRecoveryBase + 180_000,
+    });
+    const devAfterMidRecovery = await getDevice('tv-alert-race');
+    assert.equal(devAfterMidRecovery.offline_alert_sent_at, null);
+
+    // 4) POST /command with array [], power_on: '0'/'false', DELETE default-playlist
+    const arrCmd = await apiJson('/api/admin/devices/tv-conc-update/command', {
+      method: 'POST',
+      token: adminToken,
+      body: [],
+    });
+    assert.equal(arrCmd.status, 400);
+
+    const pwrStrZero = await apiJson('/api/admin/devices/tv-conc-update', {
+      method: 'PUT',
+      token: adminToken,
+      body: { power_on: '1' },
+    });
+    assert.equal(pwrStrZero.status, 200);
+    assert.equal(pwrStrZero.data.power_on, 1);
+
+    const pwrStrOff = await apiJson('/api/admin/devices/tv-conc-update', {
+      method: 'PUT',
+      token: adminToken,
+      body: { power_on: '0' },
+    });
+    assert.equal(pwrStrOff.status, 200);
+    assert.equal(pwrStrOff.data.power_on, 0);
+
+    const pwrInvalid = await apiJson('/api/admin/devices/tv-conc-update', {
+      method: 'PUT',
+      token: adminToken,
+      body: { power_on: 'invalid-bool' },
+    });
+    assert.equal(pwrInvalid.status, 400);
+
+    const delDef = await apiJson('/api/admin/playlists/default-playlist', {
+      method: 'DELETE',
+      token: adminToken,
+    });
+    assert.equal(delDef.status, 409);
+
+    // 5) APK URL validation, versionCode boolean/float rejection, and GET /api/apk/latest multi-valued proxy headers
+    const badApkJs = await apiJson('/api/admin/apk/url', {
+      method: 'POST',
+      token: adminToken,
+      body: { versionCode: 99, versionName: '9.9.0', downloadUrl: 'javascript:alert(1)' },
+    });
+    assert.equal(badApkJs.status, 400);
+
+    const badApkBool = await apiJson('/api/admin/apk/url', {
+      method: 'POST',
+      token: adminToken,
+      body: { versionCode: true, versionName: '9.9.0', downloadUrl: 'https://example.com/app.apk' },
+    });
+    assert.equal(badApkBool.status, 400);
+
+    const apkForm = new FormData();
+    apkForm.append('file', new Blob([Buffer.from('fake-apk')], { type: 'application/vnd.android.package-archive' }), 'app.apk');
+    apkForm.append('versionCode', 'true');
+    apkForm.append('versionName', '1.0.2');
+    const badUploadRes = await fetch(`${baseUrl}/api/admin/apk/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: apkForm,
+    });
+    assert.equal(badUploadRes.status, 400);
+
+    const okApkForm = new FormData();
+    okApkForm.append('file', new Blob([Buffer.from('valid-apk-bytes')], { type: 'application/vnd.android.package-archive' }), 'kiosk-v2.apk');
+    okApkForm.append('versionCode', '2');
+    okApkForm.append('versionName', '1.0.2');
+    const okUploadRes = await fetch(`${baseUrl}/api/admin/apk/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: okApkForm,
+    });
+    assert.equal(okUploadRes.status, 201);
+
+    const latestRes = await apiJson('/api/apk/latest', {
+      headers: {
+        'x-forwarded-proto': 'https, http',
+        'x-forwarded-host': 'cdn.adtv.example, internal.local',
+      },
+    });
+    assert.equal(latestRes.status, 200);
+    assert.ok(latestRes.data.downloadUrl.startsWith('https://cdn.adtv.example/api/apk/download/'));
+
+    // 6) Vercel fail-closed auth check when AUTH_SECRET / ADMIN_PASSWORD are absent
+    const vercelAuthCheckScript = `
+      import assert from 'node:assert/strict';
+      process.env.VERCEL = '1';
+      delete process.env.AUTH_SECRET;
+      delete process.env.ADMIN_PASSWORD;
+      const auth = await import('./server/auth.mjs');
+      assert.throws(() => auth.verifyCredentials('admin', 'admin123'));
+      assert.throws(() => auth.issueToken('admin'));
+      assert.equal(auth.verifyToken('bad.token'), null);
+    `;
+    const vercelAuthRes = await execFileAsync(process.execPath, ['--input-type=module', '-e', vercelAuthCheckScript], {
+      cwd: webPanelRoot,
+      env: { ...process.env, ADTV_NO_LISTEN: '1' },
+    });
+    assert.equal(vercelAuthRes.stderr.trim(), '');
+  });
+
+  it('15. Tier 5 N2 regression: coerces playlist show_clock and show_branding strings ("0"/"false"/"1"/"true") and rejects invalid values', async () => {
+    const postFalse = await apiJson('/api/admin/playlists', {
+      method: 'POST',
+      token: adminToken,
+      body: {
+        name: 'Bool String Off',
+        layout: 'fullscreen',
+        show_clock: '0',
+        show_branding: 'false',
+      },
+    });
+    assert.equal(postFalse.status, 201);
+    assert.equal(postFalse.data.show_clock, 0);
+    assert.equal(postFalse.data.show_branding, 0);
+    const plId = postFalse.data.id;
+
+    const putOn = await apiJson(`/api/admin/playlists/${plId}`, {
+      method: 'PUT',
+      token: adminToken,
+      body: {
+        show_clock: 'true',
+        show_branding: '1',
+      },
+    });
+    assert.equal(putOn.status, 200);
+    assert.equal(putOn.data.show_clock, 1);
+    assert.equal(putOn.data.show_branding, 1);
+
+    const putOff = await apiJson(`/api/admin/playlists/${plId}`, {
+      method: 'PUT',
+      token: adminToken,
+      body: {
+        show_clock: 'false',
+        show_branding: '0',
+      },
+    });
+    assert.equal(putOff.status, 200);
+    assert.equal(putOff.data.show_clock, 0);
+    assert.equal(putOff.data.show_branding, 0);
+
+    for (const badBool of ['not-a-bool', null, 2, -1, '', []]) {
+      const badPostClock = await apiJson('/api/admin/playlists', {
+        method: 'POST',
+        token: adminToken,
+        body: { name: 'Bad Bool', show_clock: badBool },
+      });
+      assert.equal(badPostClock.status, 400, `Expected 400 for POST show_clock=${JSON.stringify(badBool)}`);
+
+      const badPutBrand = await apiJson(`/api/admin/playlists/${plId}`, {
+        method: 'PUT',
+        token: adminToken,
+        body: { show_branding: badBool },
+      });
+      assert.equal(badPutBrand.status, 400, `Expected 400 for PUT show_branding=${JSON.stringify(badBool)}`);
+    }
+
+    // Direct db.mjs createPlaylist / updatePlaylist coercion & ValidationError checks
+    await assert.rejects(
+      () =>
+        dbModule.createPlaylist({
+          id: 'pl-bad-bool-db',
+          name: 'Bad DB',
+          layout: 'fullscreen',
+          ticker_text: '',
+          ticker_speed: 35,
+          bg_color: '#000',
+          accent_color: '#fff',
+          show_clock: 'invalid',
+          show_branding: 1,
+          branding_title: 'AdTV',
+          sidebar_title: '',
+          sidebar_body: '',
+          revision: 'r1',
+          updated_at: Date.now(),
+        }),
+      (err) => err instanceof dbModule.ValidationError && err.status === 400
+    );
+    await assert.rejects(
+      () => dbModule.updatePlaylist(plId, { show_clock: 'invalid' }),
+      (err) => err instanceof dbModule.ValidationError && err.status === 400
+    );
   });
 });

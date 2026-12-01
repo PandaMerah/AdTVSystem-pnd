@@ -1,14 +1,42 @@
 import crypto from 'node:crypto';
 
-const AUTH_SECRET = process.env.AUTH_SECRET || crypto.createHash('sha256').update('adtv-dev-secret-change-in-prod').digest('hex');
-const ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'admin';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin123';
+const DEV_FALLBACK_SECRET = crypto
+  .createHash('sha256')
+  .update('adtv-dev-secret-change-in-prod')
+  .digest('hex');
+
+function isVercelRuntime() {
+  return process.env.VERCEL === '1' || process.env.VERCEL === 'true';
+}
+
+function getAuthSecret() {
+  const configured = process.env.AUTH_SECRET?.trim();
+  if (configured) return configured;
+  if (isVercelRuntime()) {
+    throw new Error('Server misconfigured: AUTH_SECRET must be set on Vercel');
+  }
+  return DEV_FALLBACK_SECRET;
+}
+
+function getAdminCredentials() {
+  const username = process.env.ADMIN_USERNAME?.trim() || 'admin';
+  const rawPassword = process.env.ADMIN_PASSWORD;
+  if (isVercelRuntime()) {
+    if (!process.env.AUTH_SECRET?.trim() || !rawPassword) {
+      throw new Error('Server misconfigured: AUTH_SECRET and ADMIN_PASSWORD must be set on Vercel');
+    }
+    return { username, password: rawPassword };
+  }
+  return { username, password: rawPassword || 'admin123' };
+}
 
 export function verifyCredentials(username, password) {
-  return username === ADMIN_USERNAME && password === ADMIN_PASSWORD;
+  const creds = getAdminCredentials();
+  return username === creds.username && password === creds.password;
 }
 
 export function issueToken(username) {
+  const authSecret = getAuthSecret();
   const payload = Buffer.from(
     JSON.stringify({
       sub: username,
@@ -16,16 +44,22 @@ export function issueToken(username) {
       exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
     })
   ).toString('base64url');
-  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  const sig = crypto.createHmac('sha256', authSecret).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
 export function verifyToken(token) {
   if (!token || typeof token !== 'string') return null;
+  let authSecret;
+  try {
+    authSecret = getAuthSecret();
+  } catch {
+    return null;
+  }
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
-  const expected = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
+  const expected = crypto.createHmac('sha256', authSecret).update(payload).digest('base64url');
   const sigBuf = Buffer.from(sig);
   const expBuf = Buffer.from(expected);
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
